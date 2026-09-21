@@ -303,6 +303,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "responses",
             "evaluation",
             "ocr",
+            "decisions",
             "realtime",
         ]
     ]
