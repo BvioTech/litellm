@@ -1661,7 +1661,7 @@ def test_realtime_calls_rejects_empty_ephemeral_key_without_provider_fallback(pr
 
 def test_realtime_calls_usage_backfills_api_key_hash_for_db_loaded_key(proxy_app):
     """DB-loaded UserAPIKeyAuth (api_key=None, token=hash) gets api_key backfilled for spend updates."""
-    from litellm.proxy.auth.auth_utils import hash_token
+    from litellm.proxy.utils import hash_token
     from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
 
     vk = "sk-litellm-db-loaded-vk"
@@ -1931,7 +1931,7 @@ def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
 
 def test_realtime_calls_usage_releases_dedupe_and_returns_503_when_settlement_fails(proxy_app):
     """If spend settlement fails, dedupe lease is released and 503 is returned so retries succeed."""
-    from litellm.proxy.auth.auth_utils import hash_token
+    from litellm.proxy.utils import hash_token
     from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
 
     vk = "sk-litellm-settle-retry-vk"
@@ -2399,3 +2399,91 @@ async def test_commit_turn_dedupe_claim_requires_durable_ledger_on_redis_failure
         has_durable_ledger=True,
     )
     assert key_with_db not in rt_endpoints._RECORDED_TURN_IDS
+
+
+
+@pytest.mark.asyncio
+async def test_is_key_budget_exhausted_reads_live_cumulative_spend_without_double_adding():
+    """
+    _is_key_budget_exhausted reads live cumulative spend via get_current_spend
+    instead of relying on stale cached UserAPIKeyAuth.spend, and does not
+    re-add additional_cost when the current turn is already settled in counters.
+    """
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    stale_key = UserAPIKeyAuth(
+        api_key="hashed-key-f6",
+        spend=0.0,
+        max_budget=1.0,
+    )
+
+    # 1) Turn 1 settled at 0.6: live counter is 0.6 (< 1.0) -> must NOT double-add 0.6.
+    with patch(
+        "litellm.proxy.proxy_server.get_current_spend",
+        new=AsyncMock(return_value=0.6),
+    ) as mock_spend:
+        assert (
+            await rt_endpoints._is_key_budget_exhausted(
+                stale_key,
+                additional_cost=0.6,
+            )
+            is False
+        )
+        mock_spend.assert_awaited_once_with(
+            counter_key="spend:key:hashed-key-f6",
+            fallback_spend=0.6,
+            max_budget=1.0,
+        )
+
+    # 2) Turn 2 settled at cumulative 1.2 while cached key.spend is still 0.0 -> True.
+    with patch(
+        "litellm.proxy.proxy_server.get_current_spend",
+        new=AsyncMock(return_value=1.2),
+    ):
+        assert (
+            await rt_endpoints._is_key_budget_exhausted(
+                stale_key,
+                additional_cost=0.6,
+            )
+            is True
+        )
+
+    # 3) If live spend lookup fails, fallback still includes current turn's cost.
+    near_limit_key = UserAPIKeyAuth(
+        api_key="hashed-key-f6-fallback",
+        spend=0.5,
+        max_budget=1.0,
+    )
+    with patch(
+        "litellm.proxy.proxy_server.get_current_spend",
+        new=AsyncMock(side_effect=RuntimeError("spend counter unavailable")),
+    ):
+        assert (
+            await rt_endpoints._is_key_budget_exhausted(
+                near_limit_key,
+                additional_cost=0.6,
+            )
+            is True
+        )
+
+    # 4) After a post-commit callback failure, stale counter (< max_budget) falls back to durable DB spend.
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.proxy_server.get_current_spend",
+            new=AsyncMock(return_value=0.6),
+        ),
+        patch(
+            "litellm.proxy.db.spend_counter_reseed.SpendCounterReseed.from_db",
+            new=AsyncMock(return_value=1.2),
+        ) as mock_from_db,
+    ):
+        assert (
+            await rt_endpoints._is_key_budget_exhausted(
+                stale_key,
+                additional_cost=0.6,
+                prefer_db_floor=True,
+            )
+            is True
+        )
+        mock_from_db.assert_awaited_once()

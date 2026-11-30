@@ -1394,15 +1394,66 @@ def _with_api_key_hash(key_obj: UserAPIKeyAuth, api_key_hash: str) -> UserAPIKey
     return key_obj.model_copy(update={"api_key": api_key_hash})
 
 
-def _is_key_budget_exhausted(
+async def _is_key_budget_exhausted(
     user_api_key_dict: UserAPIKeyAuth,
     additional_cost: float | None = None,
+    *,
+    prefer_db_floor: bool = False,
 ) -> bool:
-    key_max_budget = getattr(user_api_key_dict, "max_budget", None)
-    key_spend = getattr(user_api_key_dict, "spend", None)
-    if isinstance(key_max_budget, (int, float)) and isinstance(key_spend, (int, float)):
-        extra = additional_cost if isinstance(additional_cost, (int, float)) else 0.0
-        return (key_spend + extra) >= key_max_budget
+    """
+    Determine whether the caller's Virtual Key has reached or exceeded
+    `max_budget`, reading live cumulative spend from `get_current_spend`
+    (Redis/DB spend counter) rather than relying solely on the cached
+    `UserAPIKeyAuth.spend` snapshot (which `_update_key_cache` does not mutate).
+
+    `additional_cost` is only used in `fallback_spend` (when live spend cannot
+    be read or lags behind the cached snapshot); live counter/DB values already
+    include the just-settled turn and are compared directly against `max_budget`.
+    When `prefer_db_floor=True` (post-DB-commit callback failure where the
+    counter increment may not have completed), also reads durable DB spend.
+    """
+    key_max_budget: Final = getattr(user_api_key_dict, "max_budget", None)
+    if not isinstance(key_max_budget, (int, float)):
+        return False
+
+    raw_spend: Final = getattr(user_api_key_dict, "spend", None)
+    cached_spend: Final[float] = float(raw_spend) if isinstance(raw_spend, (int, float)) else 0.0
+    extra: Final[float] = float(additional_cost) if isinstance(additional_cost, (int, float)) else 0.0
+    fallback_spend: Final[float] = cached_spend + extra
+
+    raw_key: Final = getattr(user_api_key_dict, "api_key", None) or getattr(user_api_key_dict, "token", None)
+    if isinstance(raw_key, str) and raw_key:
+        try:
+            from litellm.proxy.proxy_server import get_current_spend, prisma_client
+            from litellm.proxy.utils import hash_token
+
+            hashed_key: Final[str] = hash_token(token=raw_key) if raw_key.startswith("sk-") else raw_key
+            counter_key: Final[str] = f"spend:key:{hashed_key}"
+            current_spend: float = float(
+                await get_current_spend(
+                    counter_key=counter_key,
+                    fallback_spend=fallback_spend,
+                    max_budget=float(key_max_budget),
+                )
+            )
+            if prefer_db_floor and current_spend < float(key_max_budget) and prisma_client is not None:
+                from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
+
+                db_spend: Final = await SpendCounterReseed.from_db(
+                    prisma_client=prisma_client,
+                    counter_key=counter_key,
+                )
+                if db_spend is not None and float(db_spend) > current_spend:
+                    current_spend = float(db_spend)
+            return current_spend >= float(key_max_budget)
+        except Exception as err:
+            verbose_proxy_logger.debug(
+                "WebRTC usage live spend check fallback to cached key spend: %s",
+                err,
+            )
+
+    if isinstance(raw_spend, (int, float)):
+        return fallback_spend >= float(key_max_budget)
     return False
 
 
@@ -1989,7 +2040,7 @@ async def record_realtime_call_usage(
                     status="ok",
                     recorded_events=0,
                     response_cost=0.0,
-                    budget_exceeded=_is_key_budget_exhausted(user_api_key_dict),
+                    budget_exceeded=await _is_key_budget_exhausted(user_api_key_dict),
                 )
             if lease_state == "inflight":
                 raise HTTPException(
@@ -2005,6 +2056,7 @@ async def record_realtime_call_usage(
             "duplicate": False,
             "durable_dedupe": False,
         }
+        post_commit_callback_failed = False
         try:
             logging_obj = LiteLLMLogging(
                 model=resolved_model,
@@ -2051,6 +2103,7 @@ async def record_realtime_call_usage(
             )
         except Exception as settle_err:
             if spend_tracking_state["committed"]:
+                post_commit_callback_failed = True
                 verbose_proxy_logger.warning(
                     "Post-settlement callback failed/timed out after durable spend commit for %s (%s); "
                     "retaining dedupe to prevent duplicate billing",
@@ -2088,12 +2141,16 @@ async def record_realtime_call_usage(
                 status="ok",
                 recorded_events=0,
                 response_cost=0.0,
-                budget_exceeded=_is_key_budget_exhausted(user_api_key_dict),
+                budget_exceeded=await _is_key_budget_exhausted(user_api_key_dict),
             )
 
         # Inform the client when the settled turn puts the key over max_budget so it
         # can terminate the direct WebRTC session without dropping this turn's spend.
-        budget_exceeded = _is_key_budget_exhausted(user_api_key_dict, additional_cost=response_cost)
+        budget_exceeded = await _is_key_budget_exhausted(
+            user_api_key_dict,
+            additional_cost=response_cost,
+            prefer_db_floor=post_commit_callback_failed,
+        )
 
         return RealtimeCallUsageResponse(
             status="ok",
