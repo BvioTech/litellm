@@ -1659,3 +1659,223 @@ def test_realtime_calls_rejects_empty_ephemeral_key_without_provider_fallback(pr
         content=b"v=0\r\n",
     )
     assert response.status_code == 401
+
+
+
+def test_realtime_calls_usage_backfills_api_key_hash_for_db_loaded_key(proxy_app):
+    """DB-loaded UserAPIKeyAuth (api_key=None, token=hash) gets api_key backfilled for spend updates."""
+    from litellm.proxy.auth.auth_utils import hash_token
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    vk = "sk-litellm-db-loaded-vk"
+    vk_hash = hash_token(vk)
+    call_token = rt_endpoints._encode_realtime_call_token(
+        call_id="rtc_db_hash_1",
+        model_id="gpt-4o-realtime-preview",
+        deployment_id="dep-db-1",
+        api_key_hash=vk_hash,
+        user_id="db-user",
+        team_id="db-team",
+    )
+
+    # Simulate DB combined_view lookup where token is populated but api_key is None.
+    db_loaded_key = UserAPIKeyAuth(
+        api_key=None,
+        token=vk_hash,
+        user_id="db-user",
+        team_id="db-team",
+        models=["gpt-4o-realtime-preview"],
+    )
+
+    captured: dict = {}
+
+    async def mock_add_litellm_data(data, user_api_key_dict, *args, **kwargs):
+        captured["api_key"] = user_api_key_dict.api_key
+        captured["token"] = getattr(user_api_key_dict, "token", None)
+        return data
+
+    client = TestClient(proxy_app)
+    with (
+        patch(
+            "litellm.proxy.auth.auth_checks.get_key_object",
+            new=AsyncMock(return_value=db_loaded_key),
+        ),
+        patch(
+            "litellm.proxy.proxy_server.add_litellm_data_to_request",
+            side_effect=mock_add_litellm_data,
+        ),
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
+        ) as mock_enqueue,
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging.dispatch_success_handlers",
+            new=MagicMock(return_value="coro-placeholder"),
+        ),
+    ):
+        response = client.post(
+            "/v1/realtime/calls/usage",
+            headers={
+                "Authorization": f"Bearer {vk}",
+                "X-LiteLLM-Call-Token": call_token,
+            },
+            json={
+                "model": "gpt-4o-realtime-preview",
+                "turn_id": "turn_db_backfill_1",
+                "usage": {
+                    "total_tokens": 50,
+                    "input_tokens": 30,
+                    "output_tokens": 20,
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert captured["api_key"] == vk_hash
+    mock_enqueue.assert_called_once_with("coro-placeholder")
+
+
+@pytest.mark.asyncio
+async def test_realtime_calls_usage_redis_error_returns_503_not_duplicate():
+    """Redis errors during SET NX must raise 503 instead of silently reporting a duplicate."""
+    from fastapi import HTTPException
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    failing_redis_client = MagicMock()
+    failing_redis_client.set = AsyncMock(side_effect=ConnectionError("redis down"))
+    failing_redis_cache = MagicMock()
+    failing_redis_cache.init_async_client = MagicMock(return_value=failing_redis_client)
+    failing_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: f"ns:{key}")
+    cache_wrapper = MagicMock(redis_cache=failing_redis_cache)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await rt_endpoints._is_duplicate_turn_claim("call:1:turn:1", cache_wrapper)
+    assert exc_info.value.status_code == 503
+
+    # Contrast: Redis SET NX returning None (key already exists) IS a true duplicate.
+    dup_redis_client = MagicMock()
+    dup_redis_client.set = AsyncMock(return_value=None)
+    dup_redis_cache = MagicMock()
+    dup_redis_cache.init_async_client = MagicMock(return_value=dup_redis_client)
+    dup_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    assert await rt_endpoints._is_duplicate_turn_claim(
+        "call:1:turn:1", MagicMock(redis_cache=dup_redis_cache)
+    ) is True
+
+    # And Redis SET NX returning True means newly claimed (not a duplicate).
+    ok_redis_client = MagicMock()
+    ok_redis_client.set = AsyncMock(return_value=True)
+    ok_redis_cache = MagicMock()
+    ok_redis_cache.init_async_client = MagicMock(return_value=ok_redis_client)
+    ok_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    assert await rt_endpoints._is_duplicate_turn_claim(
+        "call:1:turn:2", MagicMock(redis_cache=ok_redis_cache)
+    ) is False
+
+    # Open RedisCircuitBreaker fast-fails with 503 without invoking Redis.
+    from litellm.caching.redis_cache import RedisCircuitBreaker
+
+    open_breaker = RedisCircuitBreaker(failure_threshold=1, recovery_timeout=60, enabled=True)
+    open_breaker.record_failure()
+    cb_redis_client = MagicMock()
+    cb_redis_client.set = AsyncMock(return_value=True)
+    cb_redis_cache = MagicMock()
+    cb_redis_cache._circuit_breaker = open_breaker
+    cb_redis_cache.init_async_client = MagicMock(return_value=cb_redis_client)
+    cb_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    with pytest.raises(HTTPException) as cb_exc:
+        await rt_endpoints._is_duplicate_turn_claim(
+            "call:1:turn:3", MagicMock(redis_cache=cb_redis_cache)
+        )
+    assert cb_exc.value.status_code == 503
+    cb_redis_client.set.assert_not_awaited()
+
+
+def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
+    """Clients cannot spoof an unknown/zero-cost or cheaper ASR model via session.updated."""
+    from fastapi import HTTPException
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    spoofed_req = rt_endpoints.RealtimeCallUsageRequest(
+        model="gpt-4o-realtime-preview",
+        events=[
+            {
+                "type": "session.updated",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "transcription": {"model": "fake-zero-cost-asr"},
+                        }
+                    }
+                },
+            },
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 12.0},
+            },
+        ],
+    )
+
+    # 1) Signed ASR model is authoritative and ignores client spoof/downgrade hints,
+    #    producing a real non-zero transcription charge.
+    from litellm.cost_calculator import handle_realtime_transcription_cost_calculation
+
+    normalized = rt_endpoints._normalize_realtime_usage_events(
+        spoofed_req,
+        signed_transcription_model="whisper-1",
+        custom_llm_provider="openai",
+    )
+    assert normalized[0]["type"] == "session.updated"
+    assert (
+        normalized[0]["session"]["audio"]["input"]["transcription"]["model"]
+        == "whisper-1"
+    )
+    assert len(normalized) == 2
+    assert (
+        handle_realtime_transcription_cost_calculation(
+            results=normalized,
+            custom_llm_provider="openai",
+            litellm_model_name="gpt-4o-realtime-preview",
+        )
+        > 0
+    )
+
+    # 2) Without a signed ASR model, an unknown/unpriced client ASR hint is rejected with 400.
+    with pytest.raises(HTTPException) as exc_info:
+        rt_endpoints._normalize_realtime_usage_events(
+            spoofed_req,
+            signed_transcription_model=None,
+            custom_llm_provider="openai",
+        )
+    assert exc_info.value.status_code == 400
+
+    # 3) Legacy report with no signed ASR model and trailing session.updated preserves priced ASR model.
+    trailing_update_req = rt_endpoints.RealtimeCallUsageRequest(
+        model="gpt-4o-realtime-preview",
+        events=[
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 5.0},
+            },
+            {
+                "type": "session.updated",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "transcription": {"model": "whisper-1"},
+                        }
+                    }
+                },
+            },
+        ],
+    )
+    trailing_normalized = rt_endpoints._normalize_realtime_usage_events(
+        trailing_update_req,
+        signed_transcription_model=None,
+        custom_llm_provider="openai",
+    )
+    assert trailing_normalized[0]["type"] == "session.updated"
+    assert (
+        trailing_normalized[0]["session"]["audio"]["input"]["transcription"]["model"]
+        == "whisper-1"
+    )
+    assert len(trailing_normalized) == 2
