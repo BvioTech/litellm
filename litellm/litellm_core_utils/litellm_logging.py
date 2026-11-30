@@ -3143,6 +3143,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     traceback.format_exc(),
                 )
                 self._handle_callback_failure(callback=callback)
+                if self.model_call_details.get("raise_on_spend_tracking_error") is True and getattr(
+                    callback, "_is_proxy_spend_tracker", False
+                ):
+                    raise
 
     def _handle_callback_failure(self, callback: Any):
         """

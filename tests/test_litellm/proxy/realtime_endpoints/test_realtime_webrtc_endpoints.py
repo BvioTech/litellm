@@ -1534,13 +1534,10 @@ async def test_realtime_calls_usage_records_turn_usage_with_call_token_and_budge
             "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging",
             _SpyLogging,
         ),
-        patch(
-            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
-        ) as mock_enqueue,
         patch.object(
             _SpyLogging,
             "dispatch_success_handlers",
-            new=MagicMock(return_value="coro-placeholder"),
+            new=AsyncMock(),
         ) as mock_dispatch,
     ):
         response = client.post(
@@ -1569,8 +1566,7 @@ async def test_realtime_calls_usage_records_turn_usage_with_call_token_and_budge
     assert body["budget_exceeded"] is True
     assert captured_logging["call_type"] == CallTypes.arealtime.value
     assert captured_logging["litellm_call_id"] == "call:rtc_call_42:turn_1"
-    mock_dispatch.assert_called_once()
-    mock_enqueue.assert_called_once_with("coro-placeholder")
+    mock_dispatch.assert_awaited_once()
 
 
 def test_realtime_calls_usage_rejects_untrusted_key_without_call_token(proxy_app):
@@ -1597,8 +1593,9 @@ def test_realtime_calls_usage_rejects_session_only_and_malformed_payloads_withou
     with (
         patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
         patch(
-            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
-        ) as mock_enqueue,
+            "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging.dispatch_success_handlers",
+            new=AsyncMock(),
+        ) as mock_dispatch,
     ):
         mock_logging.post_call_failure_hook = AsyncMock()
         session_only = client.post(
@@ -1620,7 +1617,7 @@ def test_realtime_calls_usage_rejects_session_only_and_malformed_payloads_withou
         )
     assert session_only.status_code == 400
     assert malformed.status_code == 400
-    mock_enqueue.assert_not_called()
+    mock_dispatch.assert_not_awaited()
     assert not any(k.endswith(":turn_session_only") for k in rt_endpoints._RECORDED_TURN_IDS)
 
 
@@ -1705,12 +1702,9 @@ def test_realtime_calls_usage_backfills_api_key_hash_for_db_loaded_key(proxy_app
             side_effect=mock_add_litellm_data,
         ),
         patch(
-            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
-        ) as mock_enqueue,
-        patch(
             "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging.dispatch_success_handlers",
-            new=MagicMock(return_value="coro-placeholder"),
-        ),
+            new=AsyncMock(),
+        ) as mock_dispatch,
     ):
         response = client.post(
             "/v1/realtime/calls/usage",
@@ -1731,12 +1725,12 @@ def test_realtime_calls_usage_backfills_api_key_hash_for_db_loaded_key(proxy_app
 
     assert response.status_code == 200
     assert captured["api_key"] == vk_hash
-    mock_enqueue.assert_called_once_with("coro-placeholder")
+    mock_dispatch.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_realtime_calls_usage_redis_error_returns_503_not_duplicate():
-    """Redis errors during SET NX must raise 503 instead of silently reporting a duplicate."""
+    """Redis errors raise 503; NX conflicts distinguish 'settled' vs 'inflight' leases."""
     from fastapi import HTTPException
     from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
 
@@ -1748,28 +1742,40 @@ async def test_realtime_calls_usage_redis_error_returns_503_not_duplicate():
     cache_wrapper = MagicMock(redis_cache=failing_redis_cache)
 
     with pytest.raises(HTTPException) as exc_info:
-        await rt_endpoints._is_duplicate_turn_claim("call:1:turn:1", cache_wrapper)
+        await rt_endpoints._claim_turn_dedupe_lease("call:redis:turn:1", cache_wrapper)
     assert exc_info.value.status_code == 503
 
-    # Contrast: Redis SET NX returning None (key already exists) IS a true duplicate.
-    dup_redis_client = MagicMock()
-    dup_redis_client.set = AsyncMock(return_value=None)
-    dup_redis_cache = MagicMock()
-    dup_redis_cache.init_async_client = MagicMock(return_value=dup_redis_client)
-    dup_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
-    assert await rt_endpoints._is_duplicate_turn_claim(
-        "call:1:turn:1", MagicMock(redis_cache=dup_redis_cache)
-    ) is True
+    # Redis SET NX conflict with existing "settled" marker -> "settled".
+    settled_redis_client = MagicMock()
+    settled_redis_client.set = AsyncMock(return_value=None)
+    settled_redis_client.get = AsyncMock(return_value=b"settled")
+    settled_redis_cache = MagicMock()
+    settled_redis_cache.init_async_client = MagicMock(return_value=settled_redis_client)
+    settled_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    assert await rt_endpoints._claim_turn_dedupe_lease(
+        "call:redis:turn:1", MagicMock(redis_cache=settled_redis_cache)
+    ) == "settled"
 
-    # And Redis SET NX returning True means newly claimed (not a duplicate).
+    # Redis SET NX conflict with existing "inflight" marker -> "inflight" (caller returns 503).
+    inflight_redis_client = MagicMock()
+    inflight_redis_client.set = AsyncMock(return_value=None)
+    inflight_redis_client.get = AsyncMock(return_value=b"inflight")
+    inflight_redis_cache = MagicMock()
+    inflight_redis_cache.init_async_client = MagicMock(return_value=inflight_redis_client)
+    inflight_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    assert await rt_endpoints._claim_turn_dedupe_lease(
+        "call:redis:turn:inflight", MagicMock(redis_cache=inflight_redis_cache)
+    ) == "inflight"
+
+    # Redis SET NX returning True means newly acquired lease.
     ok_redis_client = MagicMock()
     ok_redis_client.set = AsyncMock(return_value=True)
     ok_redis_cache = MagicMock()
     ok_redis_cache.init_async_client = MagicMock(return_value=ok_redis_client)
     ok_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
-    assert await rt_endpoints._is_duplicate_turn_claim(
-        "call:1:turn:2", MagicMock(redis_cache=ok_redis_cache)
-    ) is False
+    assert await rt_endpoints._claim_turn_dedupe_lease(
+        "call:redis:turn:2", MagicMock(redis_cache=ok_redis_cache)
+    ) == "acquired"
 
     # Open RedisCircuitBreaker fast-fails with 503 without invoking Redis.
     from litellm.caching.redis_cache import RedisCircuitBreaker
@@ -1783,16 +1789,17 @@ async def test_realtime_calls_usage_redis_error_returns_503_not_duplicate():
     cb_redis_cache.init_async_client = MagicMock(return_value=cb_redis_client)
     cb_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
     with pytest.raises(HTTPException) as cb_exc:
-        await rt_endpoints._is_duplicate_turn_claim(
-            "call:1:turn:3", MagicMock(redis_cache=cb_redis_cache)
+        await rt_endpoints._claim_turn_dedupe_lease(
+            "call:redis:turn:3", MagicMock(redis_cache=cb_redis_cache)
         )
     assert cb_exc.value.status_code == 503
     cb_redis_client.set.assert_not_awaited()
 
 
 def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
-    """Clients cannot spoof an unknown/zero-cost or cheaper ASR model via session.updated."""
+    """Clients cannot spoof, downgrade, or omit an authoritative ASR model for transcription billing."""
     from fastapi import HTTPException
+    from litellm.cost_calculator import handle_realtime_transcription_cost_calculation
     from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
 
     spoofed_req = rt_endpoints.RealtimeCallUsageRequest(
@@ -1817,11 +1824,12 @@ def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
 
     # 1) Signed ASR model is authoritative and ignores client spoof/downgrade hints,
     #    producing a real non-zero transcription charge.
-    from litellm.cost_calculator import handle_realtime_transcription_cost_calculation
-
     normalized = rt_endpoints._normalize_realtime_usage_events(
         spoofed_req,
         signed_transcription_model="whisper-1",
+        signed_session_type="realtime",
+        has_signed_call=True,
+        resolved_model="gpt-4o-realtime-preview",
         custom_llm_provider="openai",
     )
     assert normalized[0]["type"] == "session.updated"
@@ -1839,23 +1847,12 @@ def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
         > 0
     )
 
-    # 2) Without a signed ASR model, an unknown/unpriced client ASR hint is rejected with 400.
-    with pytest.raises(HTTPException) as exc_info:
-        rt_endpoints._normalize_realtime_usage_events(
-            spoofed_req,
-            signed_transcription_model=None,
-            custom_llm_provider="openai",
-        )
-    assert exc_info.value.status_code == 400
-
-    # 3) Legacy report with no signed ASR model and trailing session.updated preserves priced ASR model.
-    trailing_update_req = rt_endpoints.RealtimeCallUsageRequest(
+    # 2) Signed realtime call WITHOUT a server-bound ASR model rejects transcription usage
+    #    both when the client supplies a cheaper priced session.updated hint and when it
+    #    omits session events completely (preventing zero-cost fallback to realtime model).
+    cheaper_hint_req = rt_endpoints.RealtimeCallUsageRequest(
         model="gpt-4o-realtime-preview",
         events=[
-            {
-                "type": "conversation.item.input_audio_transcription.completed",
-                "usage": {"type": "duration", "seconds": 5.0},
-            },
             {
                 "type": "session.updated",
                 "session": {
@@ -1866,16 +1863,250 @@ def test_realtime_calls_usage_blocks_spoofed_zero_cost_transcription_model():
                     }
                 },
             },
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 5.0},
+            },
         ],
     )
-    trailing_normalized = rt_endpoints._normalize_realtime_usage_events(
-        trailing_update_req,
+    no_hint_req = rt_endpoints.RealtimeCallUsageRequest(
+        model="gpt-4o-realtime-preview",
+        events=[
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 5.0},
+            },
+        ],
+    )
+    for req_case in (spoofed_req, cheaper_hint_req, no_hint_req):
+        with pytest.raises(HTTPException) as exc_info:
+            rt_endpoints._normalize_realtime_usage_events(
+                req_case,
+                signed_transcription_model=None,
+                signed_session_type="realtime",
+                has_signed_call=True,
+                resolved_model="gpt-4o-realtime-preview",
+                custom_llm_provider="openai",
+            )
+        assert exc_info.value.status_code == 400
+
+    # 3) Legacy dedicated transcription call token without transcription_model falls back
+    #    to its authoritative resolved_model (ignoring spoofed client session events).
+    legacy_tr_normalized = rt_endpoints._normalize_realtime_usage_events(
+        spoofed_req,
         signed_transcription_model=None,
+        signed_session_type="transcription",
+        has_signed_call=True,
+        resolved_model="gpt-realtime-whisper",
         custom_llm_provider="openai",
     )
-    assert trailing_normalized[0]["type"] == "session.updated"
+    assert legacy_tr_normalized[0]["type"] == "session.updated"
     assert (
-        trailing_normalized[0]["session"]["audio"]["input"]["transcription"]["model"]
-        == "whisper-1"
+        legacy_tr_normalized[0]["session"]["audio"]["input"]["transcription"]["model"]
+        == "gpt-realtime-whisper"
     )
-    assert len(trailing_normalized) == 2
+    assert (
+        handle_realtime_transcription_cost_calculation(
+            results=legacy_tr_normalized,
+            custom_llm_provider="openai",
+            litellm_model_name="gpt-realtime-whisper",
+        )
+        > 0
+    )
+
+    # 4) Encrypted client_secrets token preserves transcription_model across raw SDP /calls.
+    payload_str = rt_endpoints._encode_realtime_token_payload(
+        ephemeral_key="ek_test_123",
+        model_id="gpt-4o-realtime-preview",
+        user_id="u1",
+        team_id="t1",
+        expires_at=int(time.time()) + 600,
+        session_type="realtime",
+        transcription_model="whisper-1",
+    )
+    decoded = rt_endpoints._decode_realtime_token_payload(payload_str)
+    assert decoded is not None
+    assert decoded["transcription_model"] == "whisper-1"
+
+
+def test_realtime_calls_usage_releases_dedupe_and_returns_503_when_settlement_fails(proxy_app):
+    """If spend settlement fails, dedupe lease is released and 503 is returned so retries succeed."""
+    from litellm.proxy.auth.auth_utils import hash_token
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    vk = "sk-litellm-settle-retry-vk"
+    vk_hash = hash_token(vk)
+    call_token = rt_endpoints._encode_realtime_call_token(
+        call_id="rtc_settle_retry_1",
+        model_id="gpt-4o-realtime-preview",
+        deployment_id="dep-settle-1",
+        api_key_hash=vk_hash,
+        user_id="retry-user",
+        team_id="retry-team",
+    )
+    key_obj = UserAPIKeyAuth(
+        api_key=vk_hash,
+        user_id="retry-user",
+        team_id="retry-team",
+        models=["gpt-4o-realtime-preview"],
+    )
+
+    async def mock_add_litellm_data(data, *args, **kwargs):
+        return data
+
+    # First settlement attempt fails; second attempt succeeds.
+    mock_dispatch = AsyncMock(side_effect=[RuntimeError("db write timeout"), None])
+
+    client = TestClient(proxy_app, raise_server_exceptions=False)
+    payload = {
+        "model": "gpt-4o-realtime-preview",
+        "turn_id": "turn_retry_after_failure",
+        "usage": {
+            "total_tokens": 80,
+            "input_tokens": 50,
+            "output_tokens": 30,
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {vk}",
+        "X-LiteLLM-Call-Token": call_token,
+    }
+    with (
+        patch(
+            "litellm.proxy.auth.auth_checks.get_key_object",
+            new=AsyncMock(return_value=key_obj),
+        ),
+        patch(
+            "litellm.proxy.proxy_server.add_litellm_data_to_request",
+            side_effect=mock_add_litellm_data,
+        ),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging.dispatch_success_handlers",
+            new=mock_dispatch,
+        ),
+    ):
+        mock_logging.post_call_failure_hook = AsyncMock()
+        first = client.post("/v1/realtime/calls/usage", headers=headers, json=payload)
+        assert first.status_code == 503
+        assert "call:rtc_settle_retry_1:turn_retry_after_failure" not in rt_endpoints._RECORDED_TURN_IDS
+
+        # Retry with identical turn_id now settles cleanly.
+        second = client.post("/v1/realtime/calls/usage", headers=headers, json=payload)
+        assert second.status_code == 200
+        assert second.json()["recorded_events"] == 1
+
+        # Subsequent duplicate after successful settlement is deduplicated cleanly.
+        third = client.post("/v1/realtime/calls/usage", headers=headers, json=payload)
+        assert third.status_code == 200
+        assert third.json()["recorded_events"] == 0
+        assert mock_dispatch.await_count == 2
+
+
+
+@pytest.mark.asyncio
+async def test_spend_tracker_error_propagates_through_real_handlers_when_enabled():
+    """
+    Exercise real DBSpendUpdateWriter + _ProxyDBLogger + LiteLLMLogging.async_success_handler:
+    - Real update_database failure propagates (is not swallowed to None) when raise_on_spend_tracking_error=True.
+    - Failures in _update_database_and_spend_counters propagate out of async_success_handler.
+    - Post-commit alert failures after _spend_tracking_state['committed']=True do NOT propagate.
+    """
+    import datetime
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db_logger = _ProxyDBLogger()
+
+    def _make_logging_obj() -> tuple[LiteLLMLogging, dict[str, bool]]:
+        spend_state = {"committed": False}
+        obj = LiteLLMLogging(
+            model="gpt-4o-realtime-preview",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.arealtime.value,
+            start_time=now,
+            litellm_call_id="call:prop:1",
+            function_id="record_realtime_call_usage",
+            kwargs={},
+        )
+        obj.model_call_details["raise_on_spend_tracking_error"] = True
+        obj.model_call_details["_spend_tracking_state"] = spend_state
+        obj.model_call_details["response_cost"] = 0.05
+        obj.model_call_details["litellm_params"] = {
+            "metadata": {
+                "user_api_key": "hashed-key-1",
+                "user_api_key_user_id": "u-1",
+            }
+        }
+        return obj, spend_state
+
+    # 1) Real DBSpendUpdateWriter.update_database propagates errors instead of returning None.
+    writer = DBSpendUpdateWriter()
+    with (
+        patch(
+            "litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates",
+            return_value=False,
+        ),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            side_effect=RuntimeError("db payload failure"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="db payload failure"):
+            await writer.update_database(
+                token="hashed-key-1",
+                response_cost=0.05,
+                user_id="u-1",
+                end_user_id=None,
+                team_id=None,
+                kwargs={"raise_on_spend_tracking_error": True},
+                completion_response=[],
+                start_time=now,
+                end_time=now,
+                org_id=None,
+            )
+
+    # 2) DB spend update failure propagates out of real async_success_handler.
+    logging_obj_fail, fail_state = _make_logging_obj()
+    with (
+        patch.object(litellm, "_async_success_callback", [db_logger]),
+        patch.object(litellm, "success_callback", []),
+        patch(
+            "litellm.proxy.hooks.proxy_track_cost_callback._update_database_and_spend_counters",
+            new=AsyncMock(side_effect=RuntimeError("db write failed")),
+        ),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_log,
+    ):
+        mock_proxy_log.failed_tracking_alert = AsyncMock()
+        with pytest.raises(RuntimeError, match="db write failed"):
+            await logging_obj_fail.async_success_handler(
+                result=[],
+                start_time=now,
+                end_time=now,
+            )
+    assert fail_state["committed"] is False
+
+    # 3) Post-DB-commit alert failure does NOT propagate once spend is committed.
+    logging_obj_post, post_state = _make_logging_obj()
+    with (
+        patch.object(litellm, "_async_success_callback", [db_logger]),
+        patch.object(litellm, "success_callback", []),
+        patch("litellm.proxy.proxy_server.update_cache", new=AsyncMock(return_value=None)),
+        patch("litellm.proxy.proxy_server.increment_spend_counters", new=AsyncMock(return_value=None)),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_log,
+    ):
+        mock_proxy_log.db_spend_update_writer.update_database = AsyncMock(return_value="req-1")
+        mock_proxy_log.failed_tracking_alert = AsyncMock()
+        mock_proxy_log.slack_alerting_instance.customer_spend_alert = AsyncMock(
+            side_effect=RuntimeError("slack timeout")
+        )
+        await logging_obj_post.async_success_handler(
+            result=[],
+            start_time=now,
+            end_time=now,
+        )
+    assert post_state["committed"] is True

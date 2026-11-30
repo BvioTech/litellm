@@ -287,20 +287,22 @@ class DBSpendUpdateWriter:
                 )
 
             # Single task replaces 11 create_task() calls
-            asyncio.create_task(
-                self._batch_database_updates(
-                    response_cost=response_cost,
-                    user_id=user_id,
-                    hashed_token=hashed_token,
-                    team_id=team_id,
-                    org_id=org_id,
-                    end_user_id=end_user_id,
-                    prisma_client=prisma_client,
-                    litellm_proxy_budget_name=litellm_proxy_budget_name,
-                    payload=payload,
-                    request_model_access_groups=get_request_model_access_groups(kwargs),
-                )
+            batch_coro = self._batch_database_updates(
+                response_cost=response_cost,
+                user_id=user_id,
+                hashed_token=hashed_token,
+                team_id=team_id,
+                org_id=org_id,
+                end_user_id=end_user_id,
+                prisma_client=prisma_client,
+                litellm_proxy_budget_name=litellm_proxy_budget_name,
+                payload=payload,
+                request_model_access_groups=get_request_model_access_groups(kwargs),
             )
+            if (kwargs or {}).get("raise_on_spend_tracking_error") is True:
+                await batch_coro
+            else:
+                asyncio.create_task(batch_coro)
 
             self._enqueue_tool_registry_upsert(
                 kwargs=kwargs,
@@ -323,6 +325,8 @@ class DBSpendUpdateWriter:
                 org_id,
                 end_user_id,
             )
+            if (kwargs or {}).get("raise_on_spend_tracking_error") is True:
+                raise
             return None
 
     async def _enqueue_tool_usage_transaction(

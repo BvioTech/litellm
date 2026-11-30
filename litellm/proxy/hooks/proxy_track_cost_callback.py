@@ -69,6 +69,8 @@ _CAPTURED_IDENTITY_CALL_TYPES: Final[frozenset[str]] = frozenset(
 
 
 class _ProxyDBLogger(CustomLogger):
+    _is_proxy_spend_tracker: bool = True
+
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         await self._PROXY_track_cost_callback(kwargs, response_obj, start_time, end_time)
 
@@ -392,6 +394,10 @@ class _ProxyDBLogger(CustomLogger):
             )
 
             spend_log_error("Error in tracking cost callback - %s", str(e), exc=e)
+            spend_state = kwargs.get("_spend_tracking_state")
+            already_committed = isinstance(spend_state, dict) and bool(spend_state.get("committed"))
+            if kwargs.get("raise_on_spend_tracking_error") is True and not already_committed:
+                raise
 
     @staticmethod
     async def _enrich_failure_metadata_with_key_info(metadata: dict, resolve_missing_key_identity: bool = True) -> dict:
@@ -612,6 +618,10 @@ async def _update_database_and_spend_counters(
                         "Failed to invalidate budget reservation counters after release failed"
                     )
         raise
+
+    spend_state = kwargs.get("_spend_tracking_state")
+    if isinstance(spend_state, dict):
+        spend_state["committed"] = True
 
     try:
         await increment_spend_counters(

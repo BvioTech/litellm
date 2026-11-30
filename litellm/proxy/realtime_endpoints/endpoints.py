@@ -1,5 +1,6 @@
 #### Realtime WebRTC Endpoints #####
 
+import asyncio
 from collections import OrderedDict
 import datetime
 import hashlib
@@ -18,7 +19,6 @@ from pydantic import ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -45,14 +45,17 @@ router: Final = APIRouter()
 _REALTIME_TOKEN_VERSION: Final = "realtime_v1"
 _REALTIME_CALL_TOKEN_VERSION: Final = "realtime_call_v1"
 _REALTIME_CALL_TOKEN_TTL_SECONDS: Final = 7200
+_REALTIME_USAGE_DEDUPE_INFLIGHT_TTL_SECONDS: Final = 60
 _REALTIME_USAGE_DEDUPE_TTL_SECONDS: Final = 86400
+_REALTIME_USAGE_SETTLEMENT_TIMEOUT_SECONDS: Final = 30.0
 _MAX_REALTIME_CALLS_BODY_BYTES: Final = 256 * 1024
 _MAX_REALTIME_USAGE_BODY_BYTES: Final = 128 * 1024
 _DEFAULT_REALTIME_MODEL: Final = "gpt-4o-realtime-preview"
 _DEFAULT_TRANSCRIPTION_MODEL: Final = "gpt-realtime-whisper"
 _ALLOWED_SESSION_TYPES: Final = ("realtime", "transcription")
 _MAX_USAGE_DEDUPE_ENTRIES: Final = 4096
-_RECORDED_TURN_IDS: Final[OrderedDict[str, float]] = OrderedDict()
+_INFLIGHT_TURN_IDS: Final[set[str]] = set()
+_RECORDED_TURN_IDS: Final[OrderedDict[str, str]] = OrderedDict()
 
 
 def _coerce_realtime_session_type(session_type: str | None) -> str:
@@ -204,10 +207,12 @@ def _encode_realtime_token_payload(
     session_type: str = "realtime",
     deployment_id: str | None = None,
     api_key_hash: str | None = None,
+    transcription_model: str | None = None,
 ) -> str:
     """
     Encode metadata with the upstream ephemeral key so /realtime/calls can
-    route deterministically to the same deployment without requiring query params.
+    route deterministically to the same deployment without requiring query params
+    and preserve any server-bound transcription model into X-LiteLLM-Call-Token.
     """
     payload: Final[dict[str, Any]] = {
         "v": _REALTIME_TOKEN_VERSION,
@@ -222,7 +227,41 @@ def _encode_realtime_token_payload(
         payload["deployment_id"] = deployment_id
     if api_key_hash:
         payload["api_key_hash"] = api_key_hash
+    if isinstance(transcription_model, str) and transcription_model.strip():
+        payload["transcription_model"] = transcription_model.strip()
     return json.dumps(payload, separators=(",", ":"))
+
+
+def _resolve_upstream_transcription_model(
+    model: str,
+    llm_router: Any,
+    *,
+    deployment_id: str | None = None,
+    team_model_aliases: dict[str, str] | None = None,
+) -> str:
+    """Resolve an ASR model group/alias to its upstream provider model name."""
+    transcription_upstream_model = model
+    if llm_router is not None:
+        t_aliases = _resolve_model_alias_candidates(
+            model=model,
+            llm_router=llm_router,
+            team_model_aliases=team_model_aliases,
+        )
+        t_dep = None
+        if deployment_id:
+            t_dep = llm_router.get_deployment(model_id=deployment_id)
+        if t_dep is None:
+            for t_name in t_aliases:
+                t_dep = llm_router.get_deployment_by_model_group_name(model_group_name=t_name)
+                if t_dep is not None:
+                    break
+        if t_dep is not None and t_dep.litellm_params and getattr(t_dep.litellm_params, "model", None):
+            resolved_t_model, _, _, _ = get_llm_provider(model=t_dep.litellm_params.model)
+            if resolved_t_model:
+                transcription_upstream_model = resolved_t_model
+        elif t_aliases:
+            transcription_upstream_model = t_aliases[-1]
+    return transcription_upstream_model
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
@@ -562,6 +601,29 @@ async def create_realtime_client_secret(
         )
     expires_at: Final = upstream_json.get("expires_at")
     selected_deployment_id: Final = _extract_selected_deployment_id(data)
+    bound_asr_model: str | None = None
+    final_cs_session = data.get("session") if isinstance(data, dict) else None
+    upstream_cs_session = upstream_json.get("session")
+    cs_asr_candidates = (
+        _transcription_model_candidates_from_session(final_cs_session)
+        if isinstance(final_cs_session, dict)
+        else []
+    )
+    if not cs_asr_candidates and isinstance(upstream_cs_session, dict):
+        cs_asr_candidates = _transcription_model_candidates_from_session(upstream_cs_session)
+    if session_type == "transcription":
+        bound_asr_model = _resolve_upstream_transcription_model(
+            model=cs_asr_candidates[0] if cs_asr_candidates else model,
+            llm_router=llm_router,
+            deployment_id=selected_deployment_id,
+            team_model_aliases=getattr(user_api_key_dict, "team_model_aliases", None),
+        )
+    elif cs_asr_candidates:
+        bound_asr_model = _resolve_upstream_transcription_model(
+            model=cs_asr_candidates[0],
+            llm_router=llm_router,
+            team_model_aliases=getattr(user_api_key_dict, "team_model_aliases", None),
+        )
     token_payload: Final = _encode_realtime_token_payload(
         ephemeral_key=raw_value,
         model_id=model,
@@ -570,7 +632,8 @@ async def create_realtime_client_secret(
         expires_at=expires_at if isinstance(expires_at, int) else None,
         session_type=session_type,
         deployment_id=selected_deployment_id,
-        api_key_hash=getattr(user_api_key_dict, "api_key", None),
+        api_key_hash=getattr(user_api_key_dict, "api_key", None) or getattr(user_api_key_dict, "token", None),
+        transcription_model=bound_asr_model,
     )
     encrypted_token: Final[str] = encrypt_value_helper(token_payload)
     upstream_json["value"] = encrypted_token
@@ -640,6 +703,7 @@ async def proxy_realtime_calls(
 
     openai_ephemeral_key: str | None = None
     pinned_deployment_id: str | None = None
+    token_transcription_model: str | None = None
     auth_obj: UserAPIKeyAuth
 
     if decrypted_token_value:
@@ -663,6 +727,10 @@ async def proxy_realtime_calls(
             pinned_deployment_id = raw_dep_id if isinstance(raw_dep_id, str) and raw_dep_id else None
             raw_api_key_hash = decoded_payload.get("api_key_hash")
             api_key_hash = raw_api_key_hash if isinstance(raw_api_key_hash, str) and raw_api_key_hash else None
+            raw_token_asr = decoded_payload.get("transcription_model")
+            token_transcription_model = (
+                raw_token_asr.strip() if isinstance(raw_token_asr, str) and raw_token_asr.strip() else None
+            )
         else:
             # Reject v1 payloads that failed validation (e.g. empty ephemeral_key)
             # instead of treating them as legacy raw keys or falling back to provider credentials.
@@ -793,27 +861,12 @@ async def proxy_realtime_calls(
         session_config["type"] = session_type
         bound_transcription_model: str | None = None
         if session_type == "transcription":
-            transcription_upstream_model = model
-            if llm_router is not None:
-                t_aliases = _resolve_model_alias_candidates(
-                    model=model,
-                    llm_router=llm_router,
-                    team_model_aliases=getattr(auth_obj, "team_model_aliases", None),
-                )
-                t_dep = None
-                if pinned_deployment_id:
-                    t_dep = llm_router.get_deployment(model_id=pinned_deployment_id)
-                if t_dep is None:
-                    for t_name in t_aliases:
-                        t_dep = llm_router.get_deployment_by_model_group_name(model_group_name=t_name)
-                        if t_dep is not None:
-                            break
-                if t_dep is not None and t_dep.litellm_params and getattr(t_dep.litellm_params, "model", None):
-                    resolved_t_model, _, _, _ = get_llm_provider(model=t_dep.litellm_params.model)
-                    if resolved_t_model:
-                        transcription_upstream_model = resolved_t_model
-                elif t_aliases:
-                    transcription_upstream_model = t_aliases[-1]
+            transcription_upstream_model = _resolve_upstream_transcription_model(
+                model=token_transcription_model or model,
+                llm_router=llm_router,
+                deployment_id=pinned_deployment_id,
+                team_model_aliases=getattr(auth_obj, "team_model_aliases", None),
+            )
             bound_transcription_model = transcription_upstream_model
             _set_transcription_model_on_session(
                 session=session_config,
@@ -825,7 +878,13 @@ async def proxy_realtime_calls(
             session_config["model"] = model
             rt_asr_candidates = _transcription_model_candidates_from_session(session_config)
             if rt_asr_candidates:
-                bound_transcription_model = rt_asr_candidates[0]
+                bound_transcription_model = _resolve_upstream_transcription_model(
+                    model=rt_asr_candidates[0],
+                    llm_router=llm_router,
+                    team_model_aliases=getattr(auth_obj, "team_model_aliases", None),
+                )
+            elif token_transcription_model:
+                bound_transcription_model = token_transcription_model
 
         # Pin to the exact deployment that minted the ephemeral key when available.
         route_model = model
@@ -1066,6 +1125,18 @@ async def create_realtime_transcription_session(
         raw_value: Final[str] = client_secret.get("value", "")
         expires_at: Final = client_secret.get("expires_at")
         selected_deployment_id: Final = _extract_selected_deployment_id(data)
+        ts_session = data.get("transcription_session") if isinstance(data, dict) else None
+        ts_asr_candidates = (
+            _transcription_model_candidates_from_session(ts_session)
+            if isinstance(ts_session, dict)
+            else []
+        )
+        bound_ts_asr = _resolve_upstream_transcription_model(
+            model=ts_asr_candidates[0] if ts_asr_candidates else model,
+            llm_router=llm_router,
+            deployment_id=selected_deployment_id,
+            team_model_aliases=getattr(user_api_key_dict, "team_model_aliases", None),
+        )
         token_payload: Final = _encode_realtime_token_payload(
             ephemeral_key=raw_value,
             model_id=model,
@@ -1074,7 +1145,8 @@ async def create_realtime_transcription_session(
             expires_at=expires_at if isinstance(expires_at, int) else None,
             session_type="transcription",
             deployment_id=selected_deployment_id,
-            api_key_hash=getattr(user_api_key_dict, "api_key", None),
+            api_key_hash=getattr(user_api_key_dict, "api_key", None) or getattr(user_api_key_dict, "token", None),
+            transcription_model=bound_ts_asr,
         )
         client_secret["value"] = encrypt_value_helper(token_payload)
         upstream_json["client_secret"] = client_secret
@@ -1110,30 +1182,39 @@ def _validate_realtime_usage_dict(usage: Any, context: str) -> dict[str, Any]:
     return usage
 
 
-def _check_and_mark_turn_dedupe_local(dedupe_key: str) -> bool:
-    """Return True if this turn_id was already recorded locally (idempotent retry)."""
+def _claim_turn_dedupe_local(dedupe_key: str) -> str:
+    """
+    Claim a process-local turn lease. Active in-flight keys are kept in
+    `_INFLIGHT_TURN_IDS` (unbounded, never evicted while settling) while
+    completed turns live in bounded `_RECORDED_TURN_IDS`.
+    """
     if dedupe_key in _RECORDED_TURN_IDS:
         _RECORDED_TURN_IDS.move_to_end(dedupe_key)
-        return True
-    _RECORDED_TURN_IDS[dedupe_key] = time.time()
-    while len(_RECORDED_TURN_IDS) > _MAX_USAGE_DEDUPE_ENTRIES:
-        _RECORDED_TURN_IDS.popitem(last=False)
-    return False
+        return "settled"
+    if dedupe_key in _INFLIGHT_TURN_IDS:
+        return "inflight"
+    _INFLIGHT_TURN_IDS.add(dedupe_key)
+    return "acquired"
 
 
-async def _is_duplicate_turn_claim(
+async def _claim_turn_dedupe_lease(
     dedupe_key: str,
     user_api_key_cache: Any = None,
-) -> bool:
+) -> str:
     """
-    Atomically claim a WebRTC usage turn ID across workers using Redis SET NX
-    when configured, falling back to the bounded process-local cache when Redis
-    is not configured.
+    Atomically claim a short in-flight lease for a WebRTC usage turn ID across
+    workers using Redis SET NX when configured, falling back to the bounded
+    process-local cache when Redis is not configured.
 
-    Calls the underlying Redis client's `set(..., nx=True, ex=...)` directly so
-    transient Redis connection/timeout errors raise instead of returning None
-    (which would be indistinguishable from an NX conflict and cause silent loss).
+    Returns:
+    - 'acquired' when this request holds the in-flight lease and must settle spend
+    - 'settled'  when the turn was already durably settled (safe idempotent 200)
+    - 'inflight' when another attempt is still settling (caller must return 503)
     """
+    if _RECORDED_TURN_IDS.get(dedupe_key) == "settled":
+        _RECORDED_TURN_IDS.move_to_end(dedupe_key)
+        return "settled"
+
     redis_cache = getattr(user_api_key_cache, "redis_cache", None)
     if redis_cache is not None and hasattr(redis_cache, "init_async_client"):
         from litellm.caching.redis_cache import (
@@ -1149,25 +1230,31 @@ async def _is_duplicate_turn_claim(
         )
         breaker = getattr(redis_cache, "_circuit_breaker", None)
 
-        async def _do_set_nx() -> Any:
+        async def _do_claim_or_inspect() -> str:
             redis_client = redis_cache.init_async_client()
-            return await redis_client.set(
+            claimed = await redis_client.set(
                 name=namespaced_key,
-                value="1",
+                value="inflight",
                 nx=True,
-                ex=_REALTIME_USAGE_DEDUPE_TTL_SECONDS,
+                ex=_REALTIME_USAGE_DEDUPE_INFLIGHT_TTL_SECONDS,
             )
+            if claimed:
+                return "acquired"
+            existing = await redis_client.get(namespaced_key)
+            if isinstance(existing, bytes):
+                existing = existing.decode("utf-8", errors="ignore")
+            if existing in ("settled", "1"):
+                return "settled"
+            return "inflight"
 
         try:
             if isinstance(breaker, RedisCircuitBreaker):
-                claimed = await _run_under_circuit_breaker(
+                return await _run_under_circuit_breaker(
                     breaker,
-                    "realtime_usage_dedupe_set_nx",
-                    _do_set_nx,
+                    "realtime_usage_dedupe_claim",
+                    _do_claim_or_inspect,
                 )
-            else:
-                claimed = await _do_set_nx()
-            return not bool(claimed)
+            return await _do_claim_or_inspect()
         except Exception as err:
             verbose_proxy_logger.error(
                 "WebRTC usage Redis dedupe error (%s); returning retryable 503 to avoid silent drop",
@@ -1177,14 +1264,70 @@ async def _is_duplicate_turn_claim(
                 status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Usage deduplication store temporarily unavailable; please retry",
             ) from err
-    return _check_and_mark_turn_dedupe_local(dedupe_key)
+    return _claim_turn_dedupe_local(dedupe_key)
+
+
+async def _commit_turn_dedupe_claim(
+    dedupe_key: str,
+    user_api_key_cache: Any = None,
+) -> None:
+    """Mark a settled turn as durably deduplicated (local + 24h Redis TTL)."""
+    _INFLIGHT_TURN_IDS.discard(dedupe_key)
+    _RECORDED_TURN_IDS[dedupe_key] = "settled"
+    _RECORDED_TURN_IDS.move_to_end(dedupe_key)
+    while len(_RECORDED_TURN_IDS) > _MAX_USAGE_DEDUPE_ENTRIES:
+        _RECORDED_TURN_IDS.popitem(last=False)
+
+    redis_cache = getattr(user_api_key_cache, "redis_cache", None)
+    if redis_cache is not None and hasattr(redis_cache, "init_async_client"):
+        from litellm.caching.redis_cache import (
+            RedisCircuitBreaker,
+            _run_under_circuit_breaker,
+        )
+
+        raw_key = f"realtime_usage_dedupe:{dedupe_key}"
+        namespaced_key = (
+            redis_cache.check_and_fix_namespace(key=raw_key)
+            if hasattr(redis_cache, "check_and_fix_namespace")
+            else raw_key
+        )
+        breaker = getattr(redis_cache, "_circuit_breaker", None)
+
+        async def _do_commit() -> Any:
+            redis_client = redis_cache.init_async_client()
+            return await redis_client.set(
+                name=namespaced_key,
+                value="settled",
+                ex=_REALTIME_USAGE_DEDUPE_TTL_SECONDS,
+            )
+
+        for attempt in range(2):
+            try:
+                if isinstance(breaker, RedisCircuitBreaker):
+                    await _run_under_circuit_breaker(
+                        breaker,
+                        "realtime_usage_dedupe_commit",
+                        _do_commit,
+                    )
+                else:
+                    await _do_commit()
+                return
+            except Exception as err:
+                if attempt == 0:
+                    continue
+                verbose_proxy_logger.warning(
+                    "WebRTC usage Redis dedupe TTL commit failed after settlement succeeded (%s); "
+                    "retained process-local settled marker",
+                    err,
+                )
 
 
 async def _release_turn_dedupe_claim(
     dedupe_key: str,
     user_api_key_cache: Any = None,
 ) -> None:
-    """Best-effort release of a dedupe claim if enqueueing spend fails."""
+    """Best-effort release of a dedupe claim if spend settlement fails."""
+    _INFLIGHT_TURN_IDS.discard(dedupe_key)
     _RECORDED_TURN_IDS.pop(dedupe_key, None)
     redis_cache = getattr(user_api_key_cache, "redis_cache", None)
     if redis_cache is not None and hasattr(redis_cache, "init_async_client"):
@@ -1304,8 +1447,9 @@ def _is_known_priced_asr_model(
     usage_types: set[str] | None = None,
 ) -> bool:
     """
-    Return True only when LiteLLM's model price map has a non-zero rate for
-    `model_name` matching every transcription usage type present in the batch.
+    Return True only when LiteLLM's global model price map (`litellm.get_model_info`,
+    matching `handle_realtime_transcription_cost_calculation`) has a non-zero rate
+    for `model_name` covering every transcription usage type present in the batch.
     """
     import litellm
 
@@ -1332,6 +1476,9 @@ def _normalize_realtime_usage_events(
     req: RealtimeCallUsageRequest,
     *,
     signed_transcription_model: str | None = None,
+    signed_session_type: str = "realtime",
+    has_signed_call: bool = False,
+    resolved_model: str | None = None,
     custom_llm_provider: str | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -1341,17 +1488,15 @@ def _normalize_realtime_usage_events(
     LiteLLM's realtime cost calculator and spend loggers.
 
     Requires at least one billable event so session-only batches cannot consume
-    turn deduplication keys, and prevents clients from spoofing an unknown/free
-    transcription model via `session.*` events.
+    turn deduplication keys, completely ignores untrusted client `session.*`
+    events for billing, and rejects transcription settlement unless an
+    authoritative server-bound ASR model with non-zero pricing is confirmed.
     """
     normalized: Final[list[dict[str, Any]]] = []
     has_billable_event = False
     has_response_done = False
     has_transcription_event = False
     transcription_usage_types: set[str] = set()
-    active_asr_hint: str | None = None
-    applied_asr_hints: set[str] = set()
-    has_unhinted_transcription_event = False
     if req.events is not None:
         for idx, ev in enumerate(req.events):
             if not isinstance(ev, dict):
@@ -1374,21 +1519,19 @@ def _normalize_realtime_usage_events(
             elif ev_type == "conversation.item.input_audio_transcription.completed":
                 validated_tr = _validate_realtime_usage_dict(ev.get("usage"), f"events[{idx}].usage")
                 u_type = validated_tr.get("type")
-                if isinstance(u_type, str) and u_type:
-                    transcription_usage_types.add(u_type)
-                if active_asr_hint is not None:
-                    applied_asr_hints.add(active_asr_hint)
-                else:
-                    has_unhinted_transcription_event = True
+                if u_type not in ("duration", "tokens"):
+                    raise HTTPException(
+                        status_code=http_status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unsupported transcription usage type at events[{idx}].usage.type: {u_type!r}",
+                    )
+                transcription_usage_types.add(u_type)
                 normalized.append(ev)
                 has_billable_event = True
                 has_transcription_event = True
             elif ev_type in ("session.created", "session.updated") and isinstance(ev.get("session"), dict):
-                # Never trust client session events directly; track the active ASR hint
-                # only for subsequent transcription events in this batch.
-                asr_candidates = _transcription_model_candidates_from_session(ev["session"])
-                if asr_candidates:
-                    active_asr_hint = asr_candidates[0]
+                # Never trust client-supplied session events for billing pricing;
+                # authoritative ASR model must come from server-bound call metadata.
+                continue
             else:
                 raise HTTPException(
                     status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -1417,61 +1560,52 @@ def _normalize_realtime_usage_events(
             detail="At least one billable realtime usage event ('response.done', transcription completed, or 'usage') is required",
         )
     if has_transcription_event:
-        effective_asr_model: str | None = None
         signed_asr = (
             signed_transcription_model.strip()
             if isinstance(signed_transcription_model, str) and signed_transcription_model.strip()
             else None
         )
+        resolved_call_model = (
+            resolved_model.strip()
+            if isinstance(resolved_model, str) and resolved_model.strip()
+            else None
+        )
+        authoritative_asr_model: str | None = None
         if signed_asr:
-            # Whenever the proxy signed an authoritative ASR model into the call
-            # token (dedicated transcription calls or realtime calls with an
-            # initial transcription config), ignore untrusted client hints so
-            # callers cannot downgrade billing to a cheaper or unpriced model.
-            effective_asr_model = signed_asr
-        else:
-            client_asr_hint: str | None = None
-            if applied_asr_hints:
-                # Reject mixed ASR models within a single batch since LiteLLM's
-                # realtime cost calculator prices all transcription events in a
-                # batch against one model.
-                if len(applied_asr_hints) > 1 or has_unhinted_transcription_event:
-                    raise HTTPException(
-                        status_code=http_status.HTTP_400_BAD_REQUEST,
-                        detail="Transcription usage events with different ASR models must be reported in separate requests",
-                    )
-                client_asr_hint = next(iter(applied_asr_hints))
-            elif active_asr_hint:
-                # Preserve ASR metadata on legacy reports that place session.*
-                # after the transcription event in the same batch.
-                client_asr_hint = active_asr_hint
-            if client_asr_hint:
-                # Only allow a known model with non-zero pricing for this turn's
-                # usage type so clients cannot spoof a zero-cost ASR model.
-                if not _is_known_priced_asr_model(
-                    client_asr_hint,
-                    custom_llm_provider=custom_llm_provider,
-                    usage_types=transcription_usage_types,
-                ):
-                    raise HTTPException(
-                        status_code=http_status.HTTP_400_BAD_REQUEST,
-                        detail=f"Unknown or unpriced transcription model in session event: {client_asr_hint!r}",
-                    )
-                effective_asr_model = client_asr_hint
-        if effective_asr_model:
-            normalized.insert(
-                0,
-                {
-                    "type": "session.updated",
-                    "session": {
-                        "audio": {
-                            "input": {
-                                "transcription": {"model": effective_asr_model},
-                            }
-                        }
-                    },
-                },
+            authoritative_asr_model = signed_asr
+        elif signed_session_type == "transcription" or not has_signed_call:
+            authoritative_asr_model = resolved_call_model
+
+        if not authoritative_asr_model:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Cannot settle transcription usage without a server-bound transcription model",
             )
+        if not _is_known_priced_asr_model(
+            authoritative_asr_model,
+            custom_llm_provider=custom_llm_provider,
+            usage_types=transcription_usage_types,
+        ):
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Cannot verify non-zero transcription pricing for authoritative model "
+                    f"{authoritative_asr_model!r}"
+                ),
+            )
+        normalized.insert(
+            0,
+            {
+                "type": "session.updated",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "transcription": {"model": authoritative_asr_model},
+                        }
+                    }
+                },
+            },
+        )
     return normalized
 
 
@@ -1727,6 +1861,11 @@ async def record_realtime_call_usage(
         signed_transcription_model = (
             decoded_call.get("transcription_model") if decoded_call is not None else None
         )
+        signed_session_type = (
+            _coerce_realtime_session_type(decoded_call.get("session_type"))
+            if decoded_call is not None
+            else "realtime"
+        )
 
         # Resolve upstream model/provider through the same alias rules as /realtime/calls.
         alias_candidates = _resolve_model_alias_candidates(
@@ -1758,10 +1897,13 @@ async def record_realtime_call_usage(
 
         resolved_model, custom_llm_provider, _, _ = get_llm_provider(model=upstream_model)
 
-        # Validate billable events and bind ASR pricing model BEFORE touching dedupe or spend.
+        # Validate billable events and bind authoritative ASR pricing BEFORE touching dedupe or spend.
         normalized_events: Final = _normalize_realtime_usage_events(
             req,
             signed_transcription_model=signed_transcription_model,
+            signed_session_type=signed_session_type,
+            has_signed_call=(decoded_call is not None),
+            resolved_model=resolved_model,
             custom_llm_provider=custom_llm_provider,
         )
 
@@ -1815,63 +1957,101 @@ async def record_realtime_call_usage(
             else:
                 spend_request_id = f"webrtc-{uuid.uuid4().hex}"
 
-        if req.turn_id and await _is_duplicate_turn_claim(
-            dedupe_key=spend_request_id,
-            user_api_key_cache=user_api_key_cache,
-        ):
-            return RealtimeCallUsageResponse(
-                status="ok",
-                recorded_events=0,
-                response_cost=0.0,
-                budget_exceeded=_is_key_budget_exhausted(user_api_key_dict),
+        if req.turn_id:
+            lease_state = await _claim_turn_dedupe_lease(
+                dedupe_key=spend_request_id,
+                user_api_key_cache=user_api_key_cache,
             )
-
-        logging_obj: Final = LiteLLMLogging(
-            model=resolved_model,
-            messages=[],
-            stream=False,
-            call_type=CallTypes.arealtime.value,
-            start_time=now,
-            litellm_call_id=spend_request_id,
-            function_id="record_realtime_call_usage",
-            kwargs=data,
-        )
-        logging_obj.update_from_kwargs(
-            kwargs=data,
-            model=resolved_model,
-            optional_params={"webrtc_usage_report": True},
-            litellm_params={"model": upstream_model},
-            custom_llm_provider=custom_llm_provider,
-        )
+            if lease_state == "settled":
+                return RealtimeCallUsageResponse(
+                    status="ok",
+                    recorded_events=0,
+                    response_cost=0.0,
+                    budget_exceeded=_is_key_budget_exhausted(user_api_key_dict),
+                )
+            if lease_state == "inflight":
+                raise HTTPException(
+                    status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Turn usage settlement is currently in progress; please retry",
+                )
 
         response_cost: float | None = None
+        # Mutable container shared by reference across any callback dict shallow-copies
+        # (e.g. standard_logging_payload redaction) so post-commit state is never lost.
+        spend_tracking_state: dict[str, bool] = {"committed": False}
         try:
-            response_cost = handle_realtime_stream_cost_calculation(
-                results=stream_events,
-                combined_usage_object=combined_usage,
-                custom_llm_provider=custom_llm_provider,
-                litellm_model_name=resolved_model,
-                litellm_logging_obj=logging_obj,
+            logging_obj = LiteLLMLogging(
+                model=resolved_model,
+                messages=[],
+                stream=False,
+                call_type=CallTypes.arealtime.value,
+                start_time=now,
+                litellm_call_id=spend_request_id,
+                function_id="record_realtime_call_usage",
+                kwargs=data,
             )
-        except Exception as cost_err:
-            verbose_proxy_logger.debug("WebRTC usage cost calculation fallback: %s", cost_err)
+            logging_obj.update_from_kwargs(
+                kwargs=data,
+                model=resolved_model,
+                optional_params={"webrtc_usage_report": True},
+                litellm_params={"model": upstream_model},
+                custom_llm_provider=custom_llm_provider,
+            )
+            logging_obj.model_call_details["raise_on_spend_tracking_error"] = True
+            logging_obj.model_call_details["_spend_tracking_state"] = spend_tracking_state
 
-        try:
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+            try:
+                response_cost = handle_realtime_stream_cost_calculation(
+                    results=stream_events,
+                    combined_usage_object=combined_usage,
+                    custom_llm_provider=custom_llm_provider,
+                    litellm_model_name=resolved_model,
+                    litellm_logging_obj=logging_obj,
+                )
+            except Exception as cost_err:
+                verbose_proxy_logger.debug("WebRTC usage cost calculation fallback: %s", cost_err)
+
+            # Await spend settlement directly before confirming success or committing
+            # the 24h dedupe TTL, so spend-tracker failures release the in-flight
+            # lease and return a retryable 503 instead of permanently dropping spend.
+            await asyncio.wait_for(
                 logging_obj.dispatch_success_handlers(
                     normalized_events,
                     start_time=now,
                     end_time=now,
                     prefer_async_handlers=True,
-                )
+                ),
+                timeout=_REALTIME_USAGE_SETTLEMENT_TIMEOUT_SECONDS,
             )
-        except Exception:
-            if req.turn_id:
-                await _release_turn_dedupe_claim(
-                    dedupe_key=spend_request_id,
-                    user_api_key_cache=user_api_key_cache,
+        except Exception as settle_err:
+            if spend_tracking_state["committed"]:
+                verbose_proxy_logger.warning(
+                    "Post-settlement callback failed/timed out after spend committed for %s (%s); "
+                    "retaining dedupe to prevent duplicate billing",
+                    spend_request_id,
+                    settle_err,
                 )
-            raise
+            else:
+                if req.turn_id:
+                    await _release_turn_dedupe_claim(
+                        dedupe_key=spend_request_id,
+                        user_api_key_cache=user_api_key_cache,
+                    )
+                verbose_proxy_logger.error(
+                    "WebRTC usage spend settlement failed for %s (%s); released dedupe lease for retry",
+                    spend_request_id,
+                    settle_err,
+                )
+                raise HTTPException(
+                    status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Usage settlement temporarily failed; please retry",
+                ) from settle_err
+
+        if req.turn_id:
+            await _commit_turn_dedupe_claim(
+                dedupe_key=spend_request_id,
+                user_api_key_cache=user_api_key_cache,
+            )
 
         # Inform the client when the settled turn puts the key over max_budget so it
         # can terminate the direct WebRTC session without dropping this turn's spend.
