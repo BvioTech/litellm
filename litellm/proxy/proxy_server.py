@@ -2650,6 +2650,14 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
     return fallback_spend, False
 
 
+from contextvars import ContextVar
+
+_SPEND_COUNTERS_DB_ALREADY_COMMITTED: Final[ContextVar[bool]] = ContextVar(
+    "litellm_spend_counters_db_already_committed",
+    default=False,
+)
+
+
 async def increment_spend_counters(
     token: str | None,
     team_id: str | None,
@@ -2662,6 +2670,7 @@ async def increment_spend_counters(
     request_id: str | None = None,
     request_started_at: datetime | None = None,
     model_access_groups: Sequence[str] | None = None,
+    db_spend_already_committed: bool = False,
 ):
     """
     Atomically increment spend counters for budget enforcement.
@@ -2838,7 +2847,11 @@ async def increment_spend_counters(
     # return_exceptions so a failing scope does not leave its siblings running
     # as orphaned tasks that race the caller's reservation-counter invalidation;
     # all scopes settle, then the first error propagates as before.
-    scope_results: Final = await asyncio.gather(*scope_coros, return_exceptions=True)
+    committed_ctx_token = _SPEND_COUNTERS_DB_ALREADY_COMMITTED.set(db_spend_already_committed)
+    try:
+        scope_results: Final = await asyncio.gather(*scope_coros, return_exceptions=True)
+    finally:
+        _SPEND_COUNTERS_DB_ALREADY_COMMITTED.reset(committed_ctx_token)
     scope_errors: Final = [r for r in scope_results if isinstance(r, BaseException)]
     if scope_errors:
         raise scope_errors[0]
@@ -2992,11 +3005,12 @@ async def _init_and_increment_spend_counter(
        under-counting (would allow overspend).
     4. Increment atomically (both in-memory + Redis)
     """
-    await _ensure_spend_counter_initialized(
+    reseeded_from_db = await _ensure_spend_counter_initialized(
         counter_key=counter_key,
         source_cache_key=source_cache_key,
     )
-    await _increment_spend_counter_cache(counter_key=counter_key, increment=increment)
+    if not (_SPEND_COUNTERS_DB_ALREADY_COMMITTED.get() and reseeded_from_db):
+        await _increment_spend_counter_cache(counter_key=counter_key, increment=increment)
 
 
 async def _enqueue_window_spend_row_update(
@@ -3080,7 +3094,8 @@ async def _init_and_increment_window_spend_counter(
 async def _ensure_spend_counter_initialized(
     counter_key: str,
     source_cache_key: str | list[str],
-):
+) -> bool:
+    """Return True when the counter was cold and freshly reseeded from PostgreSQL."""
     is_warm: Final = await _is_spend_counter_cache_warm(counter_key=counter_key)
     if is_warm is False:
         # Shares the per-counter lock with get_current_spend.
@@ -3090,11 +3105,13 @@ async def _ensure_spend_counter_initialized(
             counter_key=counter_key,
             require_cache_warm=True,
         )
-        if db_spend is None:
-            # DB unavailable - fall back to in-process cache (may be stale).
-            base_spend: Final = await _get_source_cache_base_spend(source_cache_key=source_cache_key)
-            if base_spend > 0:
-                await _increment_spend_counter_cache(counter_key=counter_key, increment=base_spend)
+        if db_spend is not None:
+            return True
+        # DB unavailable - fall back to in-process cache (may be stale).
+        base_spend: Final = await _get_source_cache_base_spend(source_cache_key=source_cache_key)
+        if base_spend > 0:
+            await _increment_spend_counter_cache(counter_key=counter_key, increment=base_spend)
+    return False
 
 
 async def _get_source_cache_base_spend(

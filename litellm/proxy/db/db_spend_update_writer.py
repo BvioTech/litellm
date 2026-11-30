@@ -266,6 +266,23 @@ class DBSpendUpdateWriter:
             if team_id is not None and team_id != "":
                 payload["team_id"] = team_id
 
+            if (kwargs or {}).get("idempotent_durable_spend_write") is True and prisma_client is not None:
+                return await self._commit_idempotent_durable_spend(
+                    payload=payload,
+                    response_cost=response_cost,
+                    hashed_token=hashed_token,
+                    user_id=user_id,
+                    end_user_id=end_user_id,
+                    team_id=team_id,
+                    org_id=org_id,
+                    prisma_client=prisma_client,
+                    litellm_proxy_budget_name=litellm_proxy_budget_name,
+                    kwargs=kwargs,
+                    completion_response=completion_response,
+                    request_model_access_groups=get_request_model_access_groups(kwargs),
+                    disable_spend_logs=disable_spend_logs,
+                )
+
             if disable_spend_logs is False:
                 await self._insert_spend_log_to_db(
                     payload=payload,
@@ -328,6 +345,232 @@ class DBSpendUpdateWriter:
             if (kwargs or {}).get("raise_on_spend_tracking_error") is True:
                 raise
             return None
+
+    async def _commit_idempotent_durable_spend(
+        self,
+        *,
+        payload: SpendLogsPayload,
+        response_cost: float | None,
+        hashed_token: str | None,
+        user_id: str | None,
+        end_user_id: str | None,
+        team_id: str | None,
+        org_id: str | None,
+        prisma_client: PrismaClient,
+        litellm_proxy_budget_name: str | None,
+        kwargs: dict | None,
+        completion_response: litellm.ModelResponse | Any | Exception | None,
+        request_model_access_groups: Sequence[str] | None,
+        disable_spend_logs: bool = False,
+    ) -> str | None:
+        """
+        Atomically persist a per-turn `LiteLLM_SpendLogs` row (when spend logs
+        are enabled) together with all entity spend increments inside a single
+        PostgreSQL transaction.
+
+        Guarantees cross-worker idempotency and durability even on partitioned
+        `LiteLLM_SpendLogs` tables (where PK is `(request_id, startTime)`),
+        when Redis fails, or when a worker restarts before flush queues drain:
+        - Acquires a transaction-scoped PostgreSQL advisory lock on `request_id`
+          and checks `find_first(where={"request_id": ...})` + `create_many(..., skip_duplicates=True)`
+          so retries with a fresh `startTime` cannot bypass dedupe on partitioned tables.
+        - Honors `disable_spend_logs=True` by skipping `LiteLLM_SpendLogs` writes
+          and marking `durable_dedupe=False` so the caller requires Redis dedupe commit.
+        - If any statement in the transaction fails, PostgreSQL rolls back the
+          entire transaction and the error propagates so the caller can retry.
+        """
+        spend_state = (kwargs or {}).get("_spend_tracking_state")
+        spend_amount = float(response_cost or 0.0)
+        request_id_str = str(payload.get("request_id") or "")
+        spend_log_row = prisma_client.jsonify_object({**payload})
+
+        raw_tags = payload.get("request_tags")
+        request_tags: list[str] = []
+        if isinstance(raw_tags, list):
+            request_tags = sorted({t for t in raw_tags if isinstance(t, str) and t})
+        elif isinstance(raw_tags, str) and raw_tags:
+            try:
+                parsed_tags = json.loads(raw_tags)
+                if isinstance(parsed_tags, list):
+                    request_tags = sorted({t for t in parsed_tags if isinstance(t, str) and t})
+            except Exception:
+                request_tags = []
+
+        debitable_groups = sorted(
+            set(
+                debitable_model_access_groups(
+                    attributed=request_model_access_groups,
+                    served_model_id=payload.get("model_id"),
+                    router=get_llm_router(),
+                )
+            )
+        )
+        agent_id = payload.get("agent_id")
+        wrote_durable_dedupe = False
+
+        async with prisma_client.db.tx(timeout=timedelta(seconds=30)) as tx:
+            if not disable_spend_logs:
+                if request_id_str and hasattr(tx, "execute_raw"):
+                    await tx.execute_raw(
+                        "SELECT pg_advisory_xact_lock(hashtext($1))",
+                        request_id_str,
+                    )
+                if request_id_str and hasattr(tx.litellm_spendlogs, "find_first"):
+                    existing = await tx.litellm_spendlogs.find_first(
+                        where={"request_id": request_id_str}
+                    )
+                    if existing is not None:
+                        if isinstance(spend_state, dict):
+                            spend_state["duplicate"] = True
+                            spend_state["committed"] = True
+                            spend_state["durable_dedupe"] = True
+                        return None
+                inserted_count = await tx.litellm_spendlogs.create_many(
+                    data=[spend_log_row],
+                    skip_duplicates=True,
+                )
+                if not inserted_count:
+                    if isinstance(spend_state, dict):
+                        spend_state["duplicate"] = True
+                        spend_state["committed"] = True
+                        spend_state["durable_dedupe"] = True
+                    return None
+                wrote_durable_dedupe = True
+
+            if spend_amount > 0:
+                if hashed_token:
+                    await tx.litellm_verificationtoken.update_many(
+                        where={"token": hashed_token},
+                        data={
+                            "spend": {"increment": spend_amount},
+                            "last_active": datetime.now(timezone.utc),
+                        },
+                    )
+
+                user_ids: list[str] = []
+                if user_id:
+                    user_ids.append(user_id)
+                if litellm.max_budget > 0 and litellm_proxy_budget_name and litellm_proxy_budget_name not in user_ids:
+                    user_ids.append(litellm_proxy_budget_name)
+                for uid in sorted(user_ids):
+                    await tx.litellm_usertable.update_many(
+                        where={"user_id": uid},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+
+                if end_user_id:
+                    await tx.litellm_endusertable.upsert(
+                        where={"user_id": end_user_id},
+                        data={
+                            "create": {
+                                "user_id": end_user_id,
+                                "spend": spend_amount,
+                                "blocked": False,
+                            },
+                            "update": {"spend": {"increment": spend_amount}},
+                        },
+                    )
+
+                if team_id:
+                    await tx.litellm_teamtable.update_many(
+                        where={"team_id": team_id},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+                    if user_id:
+                        await tx.litellm_teammembership.update_many(
+                            where={"team_id": team_id, "user_id": user_id},
+                            data={
+                                "spend": {"increment": spend_amount},
+                                "total_spend": {"increment": spend_amount},
+                            },
+                        )
+
+                if org_id:
+                    await tx.litellm_organizationtable.update_many(
+                        where={"organization_id": org_id},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+
+                for tag_name in request_tags:
+                    await tx.litellm_tagtable.update_many(
+                        where={"tag_name": tag_name},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+
+                for grp_name in debitable_groups:
+                    await tx.litellm_modelaccessgroupbudgettable.update_many(
+                        where={"access_group_name": grp_name},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+
+                if isinstance(agent_id, str) and agent_id:
+                    await tx.litellm_agentstable.update_many(
+                        where={"agent_id": agent_id},
+                        data={"spend": {"increment": spend_amount}},
+                    )
+
+        if isinstance(spend_state, dict):
+            spend_state["committed"] = True
+            spend_state["durable_dedupe"] = wrote_durable_dedupe
+
+        # Preserve external SPEND_LOGS_URL forwarding when configured (the
+        # external writer path posts to SPEND_LOGS_URL without re-inserting into
+        # local LiteLLM_SpendLogs).
+        if not disable_spend_logs and os.getenv("SPEND_LOGS_URL"):
+            try:
+                await self._insert_spend_log_to_db(
+                    payload=payload,
+                    prisma_client=prisma_client,
+                )
+            except Exception:
+                verbose_proxy_logger.debug(
+                    "_commit_idempotent_durable_spend: external SPEND_LOGS_URL enqueue failed: %s",
+                    traceback.format_exc(),
+                )
+
+        # Best-effort daily analytics & auxiliary queues after durable commit.
+        payload_copy = copy.deepcopy(payload)
+        for daily_coro in (
+            self.add_spend_log_transaction_to_daily_user_transaction(
+                payload=payload_copy,
+                prisma_client=prisma_client,
+            ),
+            self.add_spend_log_transaction_to_daily_end_user_transaction(
+                payload=payload_copy,
+                prisma_client=prisma_client,
+            ),
+            self.add_spend_log_transaction_to_daily_agent_transaction(
+                payload=payload_copy,
+                prisma_client=prisma_client,
+            ),
+            self.add_spend_log_transaction_to_daily_team_transaction(
+                payload=payload_copy,
+                prisma_client=prisma_client,
+            ),
+            self.add_spend_log_transaction_to_daily_org_transaction(
+                payload=payload_copy,
+                org_id=org_id,
+                prisma_client=prisma_client,
+            ),
+            self.add_spend_log_transaction_to_daily_tag_transaction(
+                payload=payload_copy,
+                prisma_client=prisma_client,
+            ),
+        ):
+            try:
+                await daily_coro
+            except Exception:
+                verbose_proxy_logger.debug(
+                    "_commit_idempotent_durable_spend: daily analytics enqueue failed: %s",
+                    traceback.format_exc(),
+                )
+        self._enqueue_tool_registry_upsert(
+            kwargs=kwargs,
+            completion_response=completion_response,
+            hashed_token=hashed_token,
+            team_id=team_id,
+        )
+        return payload.get("request_id")
 
     async def _enqueue_tool_usage_transaction(
         self,

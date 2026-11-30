@@ -2110,3 +2110,292 @@ async def test_spend_tracker_error_propagates_through_real_handlers_when_enabled
             end_time=now,
         )
     assert post_state["committed"] is True
+
+
+
+@pytest.mark.asyncio
+async def test_idempotent_durable_spend_commits_log_and_entities_atomically_and_dedupes_retries():
+    """
+    Real DBSpendUpdateWriter.update_database with idempotent_durable_spend_write=True:
+    1. First call atomically inserts LiteLLM_SpendLogs (skip_duplicates=True) and increments
+       entity spend tables in one DB transaction.
+    2. Cross-worker retry (create_many returns 0) increments ZERO entity tables and sets duplicate=True.
+    3. Mid-transaction DB error propagates with committed=False so the caller can release & retry.
+    """
+    import datetime
+    from contextlib import asynccontextmanager
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    writer = DBSpendUpdateWriter()
+    base_payload = {
+        "request_id": "call:rtc_tx_1:turn_1",
+        "call_type": "arealtime",
+        "api_key": "hashed-key-tx",
+        "spend": 0.12,
+        "total_tokens": 100,
+        "prompt_tokens": 60,
+        "completion_tokens": 40,
+        "startTime": now,
+        "endTime": now,
+        "model": "gpt-4o-realtime-preview",
+        "user": "user-tx",
+        "team_id": "team-tx",
+        "organization_id": "org-tx",
+        "metadata": "{}",
+        "cache_hit": "False",
+        "cache_key": "Cache OFF",
+        "request_tags": "[]",
+    }
+
+    def _make_prisma_client(
+        inserted_count: int,
+        fail_key_update: bool = False,
+        existing_row: object | None = None,
+    ):
+        tx = MagicMock()
+        tx.execute_raw = AsyncMock(return_value=1)
+        tx.litellm_spendlogs.find_first = AsyncMock(return_value=existing_row)
+        tx.litellm_spendlogs.create_many = AsyncMock(return_value=inserted_count)
+        if fail_key_update:
+            tx.litellm_verificationtoken.update_many = AsyncMock(
+                side_effect=RuntimeError("pg connection lost")
+            )
+        else:
+            tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+        tx.litellm_usertable.update_many = AsyncMock(return_value=1)
+        tx.litellm_teamtable.update_many = AsyncMock(return_value=1)
+        tx.litellm_teammembership.update_many = AsyncMock(return_value=1)
+        tx.litellm_organizationtable.update_many = AsyncMock(return_value=1)
+        tx.litellm_endusertable.upsert = AsyncMock(return_value=None)
+        tx.litellm_tagtable.update_many = AsyncMock(return_value=1)
+        tx.litellm_modelaccessgroupbudgettable.update_many = AsyncMock(return_value=1)
+        tx.litellm_agentstable.update_many = AsyncMock(return_value=1)
+
+        @asynccontextmanager
+        async def _tx_cm(*args, **kwargs):
+            yield tx
+
+        prisma = MagicMock()
+        prisma.jsonify_object = MagicMock(side_effect=lambda obj: obj)
+        prisma.db.tx = _tx_cm
+        return prisma, tx
+
+    # 1) First durable settlement acquires advisory lock, inserts spend log (skip_duplicates=True),
+    #    and increments entity tables in one tx.
+    prisma_ok, tx_ok = _make_prisma_client(inserted_count=1)
+    state_ok = {"committed": False, "duplicate": False, "durable_dedupe": False}
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_ok),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates", return_value=False),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            return_value=dict(base_payload),
+        ),
+    ):
+        req_id = await writer.update_database(
+            token="hashed-key-tx",
+            response_cost=0.12,
+            user_id="user-tx",
+            end_user_id=None,
+            team_id="team-tx",
+            org_id="org-tx",
+            kwargs={
+                "idempotent_durable_spend_write": True,
+                "raise_on_spend_tracking_error": True,
+                "_spend_tracking_state": state_ok,
+            },
+            completion_response=[],
+            start_time=now,
+            end_time=now,
+        )
+    assert req_id == "call:rtc_tx_1:turn_1"
+    assert state_ok == {"committed": True, "duplicate": False, "durable_dedupe": True}
+    tx_ok.execute_raw.assert_awaited_once()
+    tx_ok.litellm_spendlogs.find_first.assert_awaited_once_with(
+        where={"request_id": "call:rtc_tx_1:turn_1"}
+    )
+    tx_ok.litellm_spendlogs.create_many.assert_awaited_once()
+    assert tx_ok.litellm_spendlogs.create_many.call_args.kwargs["skip_duplicates"] is True
+    tx_ok.litellm_verificationtoken.update_many.assert_awaited_once()
+    tx_ok.litellm_usertable.update_many.assert_awaited_once()
+    tx_ok.litellm_teamtable.update_many.assert_awaited_once()
+    tx_ok.litellm_teammembership.update_many.assert_awaited_once()
+    tx_ok.litellm_organizationtable.update_many.assert_awaited_once()
+
+    # 2) Partitioned table retry (find_first matches prior request_id regardless of startTime):
+    #    skips create_many and increments ZERO entity tables.
+    prisma_part, tx_part = _make_prisma_client(
+        inserted_count=1,
+        existing_row={"request_id": "call:rtc_tx_1:turn_1"},
+    )
+    state_part = {"committed": False, "duplicate": False, "durable_dedupe": False}
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_part),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates", return_value=False),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            return_value=dict(base_payload),
+        ),
+    ):
+        part_req_id = await writer.update_database(
+            token="hashed-key-tx",
+            response_cost=0.12,
+            user_id="user-tx",
+            end_user_id=None,
+            team_id="team-tx",
+            org_id="org-tx",
+            kwargs={
+                "idempotent_durable_spend_write": True,
+                "raise_on_spend_tracking_error": True,
+                "_spend_tracking_state": state_part,
+            },
+            completion_response=[],
+            start_time=now,
+            end_time=now,
+        )
+    assert part_req_id is None
+    assert state_part == {"committed": True, "duplicate": True, "durable_dedupe": True}
+    tx_part.litellm_spendlogs.create_many.assert_not_awaited()
+    tx_part.litellm_verificationtoken.update_many.assert_not_awaited()
+
+    # 3) Concurrent ON CONFLICT DO NOTHING (create_many returns 0):
+    #    ZERO entity tables are incremented and duplicate=True is set.
+    prisma_dup, tx_dup = _make_prisma_client(inserted_count=0)
+    state_dup = {"committed": False, "duplicate": False, "durable_dedupe": False}
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_dup),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates", return_value=False),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            return_value=dict(base_payload),
+        ),
+    ):
+        dup_req_id = await writer.update_database(
+            token="hashed-key-tx",
+            response_cost=0.12,
+            user_id="user-tx",
+            end_user_id=None,
+            team_id="team-tx",
+            org_id="org-tx",
+            kwargs={
+                "idempotent_durable_spend_write": True,
+                "raise_on_spend_tracking_error": True,
+                "_spend_tracking_state": state_dup,
+            },
+            completion_response=[],
+            start_time=now,
+            end_time=now,
+        )
+    assert dup_req_id is None
+    assert state_dup == {"committed": True, "duplicate": True, "durable_dedupe": True}
+    tx_dup.litellm_spendlogs.create_many.assert_awaited_once()
+    assert tx_dup.litellm_spendlogs.create_many.call_args.kwargs["skip_duplicates"] is True
+    tx_dup.litellm_verificationtoken.update_many.assert_not_awaited()
+    tx_dup.litellm_usertable.update_many.assert_not_awaited()
+    tx_dup.litellm_teamtable.update_many.assert_not_awaited()
+
+    # 4) disable_spend_logs=True honors opt-out: skips LiteLLM_SpendLogs, commits entity spend,
+    #    and leaves durable_dedupe=False so Redis dedupe commit remains mandatory.
+    prisma_optout, tx_optout = _make_prisma_client(inserted_count=1)
+    state_optout = {"committed": False, "duplicate": False, "durable_dedupe": False}
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_optout),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", True),
+        patch("litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates", return_value=False),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            return_value=dict(base_payload),
+        ),
+    ):
+        await writer.update_database(
+            token="hashed-key-tx",
+            response_cost=0.12,
+            user_id="user-tx",
+            end_user_id=None,
+            team_id="team-tx",
+            org_id="org-tx",
+            kwargs={
+                "idempotent_durable_spend_write": True,
+                "raise_on_spend_tracking_error": True,
+                "_spend_tracking_state": state_optout,
+            },
+            completion_response=[],
+            start_time=now,
+            end_time=now,
+        )
+    assert state_optout == {"committed": True, "duplicate": False, "durable_dedupe": False}
+    tx_optout.litellm_spendlogs.create_many.assert_not_awaited()
+    tx_optout.litellm_verificationtoken.update_many.assert_awaited_once()
+
+    # 5) Mid-transaction DB error propagates out with committed=False (PostgreSQL rolls back).
+    prisma_err, _ = _make_prisma_client(inserted_count=1, fail_key_update=True)
+    state_err = {"committed": False, "duplicate": False, "durable_dedupe": False}
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_err),
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.utils.ProxyUpdateSpend.disable_spend_updates", return_value=False),
+        patch(
+            "litellm.proxy.spend_tracking.spend_tracking_utils.get_logging_payload",
+            return_value=dict(base_payload),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="pg connection lost"):
+            await writer.update_database(
+                token="hashed-key-tx",
+                response_cost=0.12,
+                user_id="user-tx",
+                end_user_id=None,
+                team_id="team-tx",
+                org_id="org-tx",
+                kwargs={
+                    "idempotent_durable_spend_write": True,
+                    "raise_on_spend_tracking_error": True,
+                    "_spend_tracking_state": state_err,
+                },
+                completion_response=[],
+                start_time=now,
+                end_time=now,
+            )
+    assert state_err == {"committed": False, "duplicate": False, "durable_dedupe": False}
+
+
+@pytest.mark.asyncio
+async def test_commit_turn_dedupe_claim_requires_durable_ledger_on_redis_failure():
+    """
+    When Redis commit fails:
+    - Without a durable DB ledger (has_durable_ledger=False), fail with 503 instead of
+      pretending a process-local marker provides cross-worker deduplication.
+    - With a durable DB ledger (has_durable_ledger=True), succeed safely without writing
+      a process-local fallback marker because PostgreSQL LiteLLM_SpendLogs enforces dedupe.
+    """
+    from fastapi import HTTPException
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    failing_redis_client = MagicMock()
+    failing_redis_client.set = AsyncMock(side_effect=ConnectionError("redis commit down"))
+    failing_redis_cache = MagicMock()
+    failing_redis_cache.init_async_client = MagicMock(return_value=failing_redis_client)
+    failing_redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
+    cache_wrapper = MagicMock(redis_cache=failing_redis_cache)
+
+    key_no_db = "call:redis_commit_fail:no_db"
+    with pytest.raises(HTTPException) as exc_info:
+        await rt_endpoints._commit_turn_dedupe_claim(
+            key_no_db,
+            cache_wrapper,
+            has_durable_ledger=False,
+        )
+    assert exc_info.value.status_code == 503
+    assert key_no_db not in rt_endpoints._RECORDED_TURN_IDS
+
+    key_with_db = "call:redis_commit_fail:with_db"
+    await rt_endpoints._commit_turn_dedupe_claim(
+        key_with_db,
+        cache_wrapper,
+        has_durable_ledger=True,
+    )
+    assert key_with_db not in rt_endpoints._RECORDED_TURN_IDS

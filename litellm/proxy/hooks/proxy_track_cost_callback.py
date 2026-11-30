@@ -312,6 +312,10 @@ class _ProxyDBLogger(CustomLogger):
                         model_access_groups=model_access_groups,
                     )
 
+                    spend_state = kwargs.get("_spend_tracking_state")
+                    if isinstance(spend_state, dict) and spend_state.get("duplicate") is True:
+                        return
+
                     # update cache (fire-and-forget for backward compat:
                     # cached object fields, soft budget alerts, etc.)
                     asyncio.create_task(
@@ -621,22 +625,27 @@ async def _update_database_and_spend_counters(
 
     spend_state = kwargs.get("_spend_tracking_state")
     if isinstance(spend_state, dict):
+        if spend_state.get("duplicate") is True:
+            return
         spend_state["committed"] = True
 
     try:
-        await increment_spend_counters(
-            token=user_api_key,
-            team_id=team_id,
-            user_id=user_id,
-            response_cost=response_cost,
-            org_id=org_id,
-            budget_reservation=budget_reservation,
-            end_user_id=end_user_id,
-            tags=request_tags,
-            request_id=spend_log_request_id,
-            request_started_at=start_time,
-            model_access_groups=model_access_groups,
-        )
+        counter_kwargs: dict[str, Any] = {
+            "token": user_api_key,
+            "team_id": team_id,
+            "user_id": user_id,
+            "response_cost": response_cost,
+            "org_id": org_id,
+            "budget_reservation": budget_reservation,
+            "end_user_id": end_user_id,
+            "tags": request_tags,
+            "request_id": spend_log_request_id,
+            "request_started_at": start_time,
+            "model_access_groups": model_access_groups,
+        }
+        if kwargs.get("idempotent_durable_spend_write") is True:
+            counter_kwargs["db_spend_already_committed"] = True
+        await increment_spend_counters(**counter_kwargs)
     except Exception:
         if budget_reservation is not None:
             try:

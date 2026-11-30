@@ -1211,10 +1211,6 @@ async def _claim_turn_dedupe_lease(
     - 'settled'  when the turn was already durably settled (safe idempotent 200)
     - 'inflight' when another attempt is still settling (caller must return 503)
     """
-    if _RECORDED_TURN_IDS.get(dedupe_key) == "settled":
-        _RECORDED_TURN_IDS.move_to_end(dedupe_key)
-        return "settled"
-
     redis_cache = getattr(user_api_key_cache, "redis_cache", None)
     if redis_cache is not None and hasattr(redis_cache, "init_async_client"):
         from litellm.caching.redis_cache import (
@@ -1270,14 +1266,24 @@ async def _claim_turn_dedupe_lease(
 async def _commit_turn_dedupe_claim(
     dedupe_key: str,
     user_api_key_cache: Any = None,
+    *,
+    has_durable_ledger: bool = False,
 ) -> None:
-    """Mark a settled turn as durably deduplicated (local + 24h Redis TTL)."""
-    _INFLIGHT_TURN_IDS.discard(dedupe_key)
-    _RECORDED_TURN_IDS[dedupe_key] = "settled"
-    _RECORDED_TURN_IDS.move_to_end(dedupe_key)
-    while len(_RECORDED_TURN_IDS) > _MAX_USAGE_DEDUPE_ENTRIES:
-        _RECORDED_TURN_IDS.popitem(last=False)
+    """
+    Commit the settled marker for a turn.
 
+    - When Redis is configured, persists the 24h `settled` marker in Redis (never
+      substituting a process-local marker for cross-worker deduplication). If
+      Redis commit fails after retries:
+        * When `has_durable_ledger=True` (PostgreSQL `LiteLLM_SpendLogs` already
+          holds the durable `request_id` PK row), log a warning and return safely
+          because cross-worker retries are deduplicated atomically by PostgreSQL.
+        * When `has_durable_ledger=False` (no DB), fail with HTTP 503 instead of
+          falsely confirming cross-worker deduplication.
+    - When Redis is not configured (single-process mode), promotes the key from
+      `_INFLIGHT_TURN_IDS` into `_RECORDED_TURN_IDS`.
+    """
+    _INFLIGHT_TURN_IDS.discard(dedupe_key)
     redis_cache = getattr(user_api_key_cache, "redis_cache", None)
     if redis_cache is not None and hasattr(redis_cache, "init_async_client"):
         from litellm.caching.redis_cache import (
@@ -1315,11 +1321,27 @@ async def _commit_turn_dedupe_claim(
             except Exception as err:
                 if attempt == 0:
                     continue
-                verbose_proxy_logger.warning(
-                    "WebRTC usage Redis dedupe TTL commit failed after settlement succeeded (%s); "
-                    "retained process-local settled marker",
+                if has_durable_ledger:
+                    verbose_proxy_logger.warning(
+                        "WebRTC usage Redis fast-path settled cache write failed (%s); "
+                        "cross-worker deduplication remains protected by durable LiteLLM_SpendLogs PK",
+                        err,
+                    )
+                    return
+                verbose_proxy_logger.error(
+                    "WebRTC usage Redis dedupe commit failed without a durable DB ledger (%s)",
                     err,
                 )
+                raise HTTPException(
+                    status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Usage deduplication commit failed; please retry",
+                ) from err
+        return
+
+    _RECORDED_TURN_IDS[dedupe_key] = "settled"
+    _RECORDED_TURN_IDS.move_to_end(dedupe_key)
+    while len(_RECORDED_TURN_IDS) > _MAX_USAGE_DEDUPE_ENTRIES:
+        _RECORDED_TURN_IDS.popitem(last=False)
 
 
 async def _release_turn_dedupe_claim(
@@ -1977,8 +1999,12 @@ async def record_realtime_call_usage(
 
         response_cost: float | None = None
         # Mutable container shared by reference across any callback dict shallow-copies
-        # (e.g. standard_logging_payload redaction) so post-commit state is never lost.
-        spend_tracking_state: dict[str, bool] = {"committed": False}
+        # (e.g. standard_logging_payload redaction) so post-commit/duplicate state is never lost.
+        spend_tracking_state: dict[str, bool] = {
+            "committed": False,
+            "duplicate": False,
+            "durable_dedupe": False,
+        }
         try:
             logging_obj = LiteLLMLogging(
                 model=resolved_model,
@@ -1998,6 +2024,7 @@ async def record_realtime_call_usage(
                 custom_llm_provider=custom_llm_provider,
             )
             logging_obj.model_call_details["raise_on_spend_tracking_error"] = True
+            logging_obj.model_call_details["idempotent_durable_spend_write"] = True
             logging_obj.model_call_details["_spend_tracking_state"] = spend_tracking_state
 
             try:
@@ -2011,9 +2038,8 @@ async def record_realtime_call_usage(
             except Exception as cost_err:
                 verbose_proxy_logger.debug("WebRTC usage cost calculation fallback: %s", cost_err)
 
-            # Await spend settlement directly before confirming success or committing
-            # the 24h dedupe TTL, so spend-tracker failures release the in-flight
-            # lease and return a retryable 503 instead of permanently dropping spend.
+            # Await atomic DB spend settlement directly before confirming success
+            # or committing the Redis fast-path dedupe marker.
             await asyncio.wait_for(
                 logging_obj.dispatch_success_handlers(
                     normalized_events,
@@ -2026,7 +2052,7 @@ async def record_realtime_call_usage(
         except Exception as settle_err:
             if spend_tracking_state["committed"]:
                 verbose_proxy_logger.warning(
-                    "Post-settlement callback failed/timed out after spend committed for %s (%s); "
+                    "Post-settlement callback failed/timed out after durable spend commit for %s (%s); "
                     "retaining dedupe to prevent duplicate billing",
                     spend_request_id,
                     settle_err,
@@ -2051,6 +2077,18 @@ async def record_realtime_call_usage(
             await _commit_turn_dedupe_claim(
                 dedupe_key=spend_request_id,
                 user_api_key_cache=user_api_key_cache,
+                has_durable_ledger=(
+                    bool(spend_tracking_state["durable_dedupe"])
+                    or bool(spend_tracking_state["committed"])
+                ),
+            )
+
+        if spend_tracking_state["duplicate"]:
+            return RealtimeCallUsageResponse(
+                status="ok",
+                recorded_events=0,
+                response_cost=0.0,
+                budget_exceeded=_is_key_budget_exhausted(user_api_key_dict),
             )
 
         # Inform the client when the settled turn puts the key over max_budget so it
