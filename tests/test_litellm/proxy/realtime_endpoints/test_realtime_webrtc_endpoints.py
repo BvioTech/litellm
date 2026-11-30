@@ -1199,3 +1199,463 @@ async def test_transcription_sessions_wraps_route_exception(
         assert "Model not allowed" in response.text
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+# --- Bvio WebRTC hardening tests ---
+
+
+def test_encode_realtime_token_payload_carries_deployment_id_and_api_key_hash():
+    payload = _encode_realtime_token_payload(
+        ephemeral_key="epk_sticky",
+        model_id="gpt-realtime-2",
+        user_id="u1",
+        team_id="t1",
+        expires_at=2000000000,
+        deployment_id="dep-uuid-42",
+        api_key_hash="sk-hash-99",
+    )
+    decoded = _decode_realtime_token_payload(payload)
+    assert decoded is not None
+    assert decoded["deployment_id"] == "dep-uuid-42"
+    assert decoded["api_key_hash"] == "sk-hash-99"
+
+
+@pytest.mark.asyncio
+async def test_client_secrets_pins_selected_deployment_and_calls_routes_to_it(
+    proxy_app,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
+):
+    """
+    /v1/realtime/client_secrets captures the selected deployment_id from
+    litellm_metadata.model_info.id and /v1/realtime/calls pins routing to that
+    exact deployment_id when llm_router.has_model_id() is True.
+    """
+    future_expires_at = int(time.time()) + 3600
+    captured_calls = {}
+
+    async def _mock_client_secrets_route(*args, **kwargs):
+        data = kwargs["data"]
+        data.setdefault("litellm_metadata", {})["model_info"] = {"id": "dep-east-1"}
+
+        async def _inner():
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 200
+            resp.text = f'{{"value":"epk_east_1","expires_at":{future_expires_at}}}'
+            resp.content = resp.text.encode()
+            resp.headers = {}
+            resp.json.return_value = {
+                "value": "epk_east_1",
+                "expires_at": future_expires_at,
+            }
+            return resp
+
+        return _inner()
+
+    async def _mock_calls_route(*args, **kwargs):
+        captured_calls["data"] = kwargs["data"]
+
+        async def _inner():
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 201
+            resp.content = b"v=0\r\na=answer\r\n"
+            resp.headers = {
+                "content-type": "application/sdp",
+                "location": "/v1/realtime/calls/rtc_sticky_123",
+            }
+            return resp
+
+        return _inner()
+
+    fake_router = MagicMock()
+    fake_router.has_model_id.side_effect = lambda mid: mid == "dep-east-1"
+
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key="hashed-key-1",
+        user_id="u1",
+        team_id="t1",
+    )
+    try:
+        client = TestClient(proxy_app)
+        with (
+            patch(
+                "litellm.proxy.proxy_server.route_request",
+                side_effect=_mock_client_secrets_route,
+            ),
+            patch(
+                "litellm.proxy.proxy_server.add_litellm_data_to_request",
+                side_effect=mock_add_litellm_data,
+            ),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+            mock_logging.post_call_failure_hook = AsyncMock()
+            secret_resp = client.post(
+                "/v1/realtime/client_secrets",
+                headers={"Authorization": "Bearer sk-virtual-key"},
+                json={"model": "gpt-realtime-2"},
+            )
+
+        assert secret_resp.status_code == 200
+        encrypted_token = secret_resp.json()["value"]
+
+        with (
+            patch(
+                "litellm.proxy.proxy_server.route_request",
+                side_effect=_mock_calls_route,
+            ),
+            patch(
+                "litellm.proxy.proxy_server.add_litellm_data_to_request",
+                side_effect=mock_add_litellm_data,
+            ),
+            patch("litellm.proxy.proxy_server.llm_router", fake_router),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+            mock_logging.post_call_failure_hook = AsyncMock()
+            call_resp = client.post(
+                "/v1/realtime/calls",
+                headers={"Authorization": f"Bearer {encrypted_token}"},
+                content=b"v=0\r\na=offer\r\n",
+            )
+
+        assert call_resp.status_code == 201
+        assert call_resp.headers.get("location") == "/v1/realtime/calls/rtc_sticky_123"
+        assert call_resp.headers.get("x-litellm-deployment-id") == "dep-east-1"
+        assert captured_calls["data"]["model"] == "dep-east-1"
+        assert captured_calls["data"]["openai_ephemeral_key"] == "epk_east_1"
+        assert captured_calls["data"]["session"]["model"] == "gpt-realtime-2"
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_realtime_calls_accepts_multipart_form_and_enforces_authorized_model(
+    proxy_app,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
+):
+    """
+    OpenAI GA clients send multipart/form-data with sdp + session JSON.
+    Extra session fields (instructions/tools) are preserved while model is
+    overridden with the token's authorized model.
+    """
+    captured = {}
+
+    async def _capturing_route(*args, **kwargs):
+        captured["data"] = kwargs["data"]
+
+        async def _inner():
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 201
+            resp.content = b"v=0\r\n"
+            resp.headers = {"content-type": "application/sdp"}
+            return resp
+
+        return _inner()
+
+    token_payload = _encode_realtime_token_payload(
+        ephemeral_key="epk_mp",
+        model_id="gpt-realtime-2",
+        user_id="u1",
+        team_id="t1",
+        expires_at=int(time.time()) + 3600,
+    )
+    encrypted_token = encrypt_value_helper(token_payload)
+
+    client = TestClient(proxy_app)
+    with (
+        patch(
+            "litellm.proxy.proxy_server.route_request",
+            side_effect=_capturing_route,
+        ),
+        patch(
+            "litellm.proxy.proxy_server.add_litellm_data_to_request",
+            side_effect=mock_add_litellm_data,
+        ),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+    ):
+        mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+        mock_logging.post_call_failure_hook = AsyncMock()
+        response = client.post(
+            "/v1/realtime/calls",
+            headers={"Authorization": f"Bearer {encrypted_token}"},
+            files={
+                "sdp": (None, "v=0\r\na=multipart-offer\r\n", "text/plain"),
+                "session": (
+                    None,
+                    json.dumps(
+                        {
+                            "type": "realtime",
+                            "model": "unauthorized-model-attempt",
+                            "instructions": "You are Violoop.",
+                            "tools": [{"type": "function", "name": "dispatch_violoop_task"}],
+                        }
+                    ),
+                    "application/json",
+                ),
+            },
+        )
+
+    assert response.status_code == 201
+    assert captured["data"]["sdp_body"] == b"v=0\r\na=multipart-offer\r\n"
+    assert captured["data"]["session"]["model"] == "gpt-realtime-2"
+    assert captured["data"]["session"]["instructions"] == "You are Violoop."
+    assert captured["data"]["session"]["tools"][0]["name"] == "dispatch_violoop_task"
+
+
+@pytest.mark.asyncio
+async def test_realtime_calls_unified_virtual_key_auth_skips_client_secrets(
+    proxy_app,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
+):
+    """
+    A trusted device holding a LiteLLM Virtual Key can call POST /v1/realtime/calls
+    directly (OpenAI GA Unified Interface) without calling /client_secrets first.
+    """
+    captured = {}
+
+    async def _capturing_route(*args, **kwargs):
+        captured["data"] = kwargs["data"]
+
+        async def _inner():
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 201
+            resp.content = b"v=0\r\na=unified-answer\r\n"
+            resp.headers = {
+                "content-type": "application/sdp",
+                "location": "/v1/realtime/calls/rtc_unified_1",
+            }
+            return resp
+
+        return _inner()
+
+    client = TestClient(proxy_app)
+    with (
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.user_api_key_auth",
+            new=AsyncMock(
+                return_value=UserAPIKeyAuth(
+                    api_key="hashed-vk",
+                    user_id="device-user",
+                    team_id="device-team",
+                    models=["gpt-realtime-2"],
+                )
+            ),
+        ),
+        patch(
+            "litellm.proxy.proxy_server.route_request",
+            side_effect=_capturing_route,
+        ),
+        patch(
+            "litellm.proxy.proxy_server.add_litellm_data_to_request",
+            side_effect=mock_add_litellm_data,
+        ),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+    ):
+        mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+        mock_logging.post_call_failure_hook = AsyncMock()
+        response = client.post(
+            "/v1/realtime/calls",
+            headers={"Authorization": "Bearer sk-litellm-virtual-key"},
+            files={
+                "sdp": (None, "v=0\r\na=unified-offer\r\n", "text/plain"),
+                "session": (
+                    None,
+                    json.dumps({"type": "realtime", "model": "gpt-realtime-2"}),
+                    "application/json",
+                ),
+            },
+        )
+
+    assert response.status_code == 201
+    assert response.headers.get("location") == "/v1/realtime/calls/rtc_unified_1"
+    assert response.headers.get("x-litellm-call-token")
+    assert captured["data"]["model"] == "gpt-realtime-2"
+    assert captured["data"]["openai_ephemeral_key"] is None
+    assert captured["data"]["sdp_body"] == b"v=0\r\na=unified-offer\r\n"
+
+
+@pytest.mark.asyncio
+async def test_realtime_calls_usage_records_turn_usage_with_call_token_and_budget_flag(
+    proxy_app,
+    mock_add_litellm_data,
+):
+    """
+    POST /v1/realtime/calls/usage authenticates via proxy-issued X-LiteLLM-Call-Token
+    without blocking budget-exhausted keys, settles already-incurred spend, and
+    signals budget_exceeded=True when the key is at or over max_budget.
+    """
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+    from litellm.proxy.utils import hash_token
+    from litellm.types.utils import CallTypes
+
+    captured_logging = {}
+    orig_logging_cls = rt_endpoints.LiteLLMLogging
+
+    class _SpyLogging(orig_logging_cls):
+        def __init__(self, *args, **kwargs):
+            captured_logging["call_type"] = kwargs.get("call_type")
+            captured_logging["litellm_call_id"] = kwargs.get("litellm_call_id")
+            super().__init__(*args, **kwargs)
+
+    vk = "sk-litellm-virtual-key"
+    vk_hash = hash_token(vk)
+    call_token = rt_endpoints._encode_realtime_call_token(
+        call_id="rtc_call_42",
+        model_id="gpt-4o-realtime-preview",
+        deployment_id="dep-alias-1",
+        api_key_hash=vk_hash,
+        user_id="device-user",
+        team_id="device-team",
+    )
+
+    exhausted_key_obj = UserAPIKeyAuth(
+        api_key=vk_hash,
+        user_id="device-user",
+        team_id="device-team",
+        models=["gpt-4o-realtime-preview"],
+        spend=10.0,
+        max_budget=10.0,
+    )
+
+    client = TestClient(proxy_app)
+    with (
+        patch(
+            "litellm.proxy.auth.auth_checks.get_key_object",
+            new=AsyncMock(return_value=exhausted_key_obj),
+        ),
+        patch(
+            "litellm.proxy.proxy_server.add_litellm_data_to_request",
+            side_effect=mock_add_litellm_data,
+        ),
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.LiteLLMLogging",
+            _SpyLogging,
+        ),
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
+        ) as mock_enqueue,
+        patch.object(
+            _SpyLogging,
+            "dispatch_success_handlers",
+            new=MagicMock(return_value="coro-placeholder"),
+        ) as mock_dispatch,
+    ):
+        response = client.post(
+            "/v1/realtime/calls/usage",
+            headers={
+                "Authorization": f"Bearer {vk}",
+                "X-LiteLLM-Call-Token": call_token,
+            },
+            json={
+                "model": "spoofed-model-ignored",
+                "call_id": "spoofed-call-ignored",
+                "turn_id": "turn_1",
+                "session_id": "voice_sess_1",
+                "usage": {
+                    "total_tokens": 150,
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["recorded_events"] == 1
+    assert body["budget_exceeded"] is True
+    assert captured_logging["call_type"] == CallTypes.arealtime.value
+    assert captured_logging["litellm_call_id"] == "call:rtc_call_42:turn_1"
+    mock_dispatch.assert_called_once()
+    mock_enqueue.assert_called_once_with("coro-placeholder")
+
+
+def test_realtime_calls_usage_rejects_untrusted_key_without_call_token(proxy_app):
+    """Non-admin virtual keys cannot report spend without a proxy-issued call token."""
+    client = TestClient(proxy_app, raise_server_exceptions=False)
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging:
+        mock_logging.post_call_failure_hook = AsyncMock()
+        response = client.post(
+            "/v1/realtime/calls/usage",
+            headers={"Authorization": "Bearer sk-untrusted-virtual-key"},
+            json={
+                "model": "gpt-4o-realtime-preview",
+                "usage": {"total_tokens": 10},
+            },
+        )
+    assert response.status_code == 403
+
+
+def test_realtime_calls_usage_rejects_session_only_and_malformed_payloads_without_dedupe(proxy_app):
+    """Session-only batches and malformed usage return 400 and never consume turn dedupe."""
+    from litellm.proxy.realtime_endpoints import endpoints as rt_endpoints
+
+    client = TestClient(proxy_app, raise_server_exceptions=False)
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        patch(
+            "litellm.proxy.realtime_endpoints.endpoints.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue"
+        ) as mock_enqueue,
+    ):
+        mock_logging.post_call_failure_hook = AsyncMock()
+        session_only = client.post(
+            "/v1/realtime/calls/usage",
+            headers={"Authorization": "Bearer sk-test-master-key"},
+            json={
+                "model": "gpt-4o-realtime-preview",
+                "turn_id": "turn_session_only",
+                "events": [{"type": "session.updated", "session": {"model": "gpt-4o-realtime-preview"}}],
+            },
+        )
+        malformed = client.post(
+            "/v1/realtime/calls/usage",
+            headers={"Authorization": "Bearer sk-test-master-key"},
+            json={
+                "model": "gpt-4o-realtime-preview",
+                "events": [{"type": "response.done", "response": {"usage": "not-a-dict"}}],
+            },
+        )
+    assert session_only.status_code == 400
+    assert malformed.status_code == 400
+    mock_enqueue.assert_not_called()
+    assert not any(k.endswith(":turn_session_only") for k in rt_endpoints._RECORDED_TURN_IDS)
+
+
+def test_realtime_calls_rejects_oversized_sdp_before_auth_and_exposes_cors_headers(proxy_app):
+    """Oversized SDP requests fail with 413 and CORS exposes WebRTC call headers."""
+    from litellm.constants import LITELLM_UI_ALLOW_HEADERS
+
+    assert "location" in LITELLM_UI_ALLOW_HEADERS
+    assert "x-litellm-deployment-id" in LITELLM_UI_ALLOW_HEADERS
+    assert "x-litellm-call-token" in LITELLM_UI_ALLOW_HEADERS
+
+    client = TestClient(proxy_app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/realtime/calls",
+        headers={"Authorization": "Bearer sk-test-master-key"},
+        content=b"a" * (300 * 1024),
+    )
+    assert response.status_code == 413
+
+
+def test_realtime_calls_rejects_empty_ephemeral_key_without_provider_fallback(proxy_app):
+    """An encrypted v1 token with empty ephemeral_key must return 401, never use provider key."""
+    empty_payload = json.dumps(
+        {
+            "v": "realtime_v1",
+            "ephemeral_key": "",
+            "model_id": "gpt-4o-realtime-preview",
+            "expires_at": int(time.time()) + 3600,
+        }
+    )
+    encrypted = encrypt_value_helper(empty_payload)
+    client = TestClient(proxy_app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/realtime/calls",
+        headers={"Authorization": f"Bearer {encrypted}"},
+        content=b"v=0\r\n",
+    )
+    assert response.status_code == 401

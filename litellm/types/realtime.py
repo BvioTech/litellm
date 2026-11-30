@@ -175,3 +175,35 @@ class RealtimeInputAudioTranscriptionUsage(TypedDict):
     output_tokens: ReadOnly[int]
     total_tokens: ReadOnly[int]
     input_token_details: ReadOnly[RealtimeInputAudioTranscriptionUsageInputTokenDetails]
+
+
+class RealtimeCallUsageRequest(BaseModel):
+    """
+    Request body for POST /v1/realtime/calls/usage.
+
+    Allows trusted WebRTC clients (whose media and oai-events DataChannel flow
+    directly to the upstream provider) to report turn/session usage telemetry
+    back to LiteLLM for spend tracking. Because media traffic bypasses LiteLLM,
+    client-reported usage should be paired with pre-call budget checks and
+    provider-side billing reconciliation for untrusted callers.
+    """
+
+    model_config = {"extra": "allow"}
+
+    model: str
+    call_id: str | None = None
+    call_token: str | None = None
+    turn_id: str | None = None
+    session_id: str | None = None
+    deployment_id: str | None = None
+    usage: dict[str, Any] | None = None
+    events: list[dict[str, Any]] | None = None
+
+
+class RealtimeCallUsageResponse(BaseModel):
+    """Response from POST /v1/realtime/calls/usage."""
+
+    status: Literal["ok"] = "ok"
+    recorded_events: int
+    response_cost: float | None = None
+    budget_exceeded: bool = False

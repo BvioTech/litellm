@@ -240,8 +240,8 @@ async def acreate_realtime_transcription_session(
 
 @wrapper_client
 async def arealtime_calls(
-    openai_ephemeral_key: str,
-    sdp_body: bytes,
+    openai_ephemeral_key: str | None = None,
+    sdp_body: bytes = b"",
     model: str | None = None,
     session: dict[str, Any] | None = None,
     timeout: float | None = None,
@@ -261,12 +261,18 @@ async def arealtime_calls(
         api_base=litellm_params.api_base,
         api_key=litellm_params.api_key,
     )
-    provider_config, resolved_api_base, _ = _get_realtime_http_provider_config(
+    provider_config, resolved_api_base, resolved_api_key = _get_realtime_http_provider_config(
         custom_llm_provider=custom_llm_provider,
         dynamic_api_base=dynamic_api_base,
         dynamic_api_key=dynamic_api_key,
         litellm_params=litellm_params,
     )
+    if openai_ephemeral_key is None:
+        effective_call_key: Final = resolved_api_key
+    elif isinstance(openai_ephemeral_key, str) and openai_ephemeral_key.strip():
+        effective_call_key = openai_ephemeral_key
+    else:
+        raise ValueError("openai_ephemeral_key must be a non-empty string when provided")
     if session is not None:
         session = _with_resolved_session_model(session, model_name)
     litellm_logging_obj.update_from_kwargs(
@@ -278,7 +284,7 @@ async def arealtime_calls(
     )
     return await base_llm_http_handler.async_realtime_calls_handler(
         api_base=resolved_api_base,
-        openai_ephemeral_key=openai_ephemeral_key,
+        openai_ephemeral_key=effective_call_key,
         sdp_body=sdp_body,
         logging_obj=litellm_logging_obj,
         timeout=timeout or request_timeout,

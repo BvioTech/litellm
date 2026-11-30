@@ -151,6 +151,9 @@ LITELLM_UI_ALLOW_HEADERS: Final = [
     "x-litellm-applied-guardrails",
     "x-litellm-guardrail-scan-id",
     "x-litellm-cache-key",
+    "location",
+    "x-litellm-deployment-id",
+    "x-litellm-call-token",
 ]
 
 # Gemini model-specific minimal thinking budget constants
