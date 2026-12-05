@@ -35,6 +35,7 @@ from ..llms.azure.common_utils import get_azure_ad_token
 from ..llms.azure.realtime.handler import AzureOpenAIRealtime
 from ..llms.bedrock.realtime.handler import BedrockRealtime
 from ..llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
+from ..llms.dashscope.realtime.handler import DashScopeRealtime
 from ..llms.openai.realtime.handler import OpenAIRealtime
 from ..llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
@@ -45,6 +46,7 @@ azure_realtime: Final = AzureOpenAIRealtime()
 openai_realtime: Final = OpenAIRealtime()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
+dashscope_realtime: Final = DashScopeRealtime()
 vertex_llm_base: Final = VertexBase()
 base_llm_http_handler = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, Any]] = MappingProxyType({})
@@ -502,6 +504,19 @@ async def _arealtime(
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=_build_litellm_metadata(kwargs),
         )
+    elif _custom_llm_provider == "dashscope":
+        await dashscope_realtime.async_realtime(  # pyright: ignore[reportUnknownMemberType]  # the shared handler takes an untyped litellm_metadata dict
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=dynamic_api_base,
+            api_key=dynamic_api_key,
+            client=None,
+            timeout=timeout,
+            query_params=query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # _arealtime's **kwargs are untyped
+            litellm_metadata=_build_litellm_metadata(kwargs),
+        )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = (
             kwargs.get("vertex_credentials")
@@ -651,6 +666,13 @@ async def _realtime_health_check(
         )
     elif custom_llm_provider == "xai":
         url = xai_realtime._construct_url(api_base=api_base or "https://api.x.ai/v1", query_params={"model": model})
+    elif custom_llm_provider == "dashscope":
+        _, _, dashscope_api_key, dashscope_api_base = get_llm_provider(
+            model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
+        )
+        return await dashscope_realtime.health_check(
+            model=model, api_base=dashscope_api_base, api_key=dashscope_api_key or ""
+        )
     elif custom_llm_provider == "vertex_ai":
         vertex_model_params: Final = model_params or {}
         resolved_location: Final = vertex_llm_base.get_vertex_region(
