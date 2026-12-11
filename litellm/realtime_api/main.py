@@ -1212,7 +1212,11 @@ async def _arealtime(
         if not ds_api_key:
             raise ValueError("api_key is required for DashScope realtime calls (set api_key or DASHSCOPE_API_KEY)")
 
-        ds_extra_headers: Final = kwargs.get("extra_headers") or litellm_params.extra_headers
+        ds_extra_headers: Final = (
+            kwargs.get("extra_headers")
+            or getattr(litellm_params, "extra_headers", None)
+            or ((litellm_params.model_extra or {}).get("extra_headers") if hasattr(litellm_params, "model_extra") else None)
+        )
         await dashscope_realtime.async_realtime(
             model=model,
             websocket=websocket,
