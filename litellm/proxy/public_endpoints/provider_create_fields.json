@@ -1276,8 +1276,8 @@
         "key": "api_base",
         "label": "API Base",
         "placeholder": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "tooltip": "The base URL for your Dashscope server. Defaults to https://dashscope-intl.aliyuncs.com/compatible-mode/v1 if not specified.",
-        "required": true,
+        "tooltip": "DashScope endpoint. Intl chat default: https://dashscope-intl.aliyuncs.com/compatible-mode/v1 (Mainland China chat: https://dashscope.aliyuncs.com/compatible-mode/v1). For Qwen3.5/3.8 Omni Realtime, use wss://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime.",
+        "required": false,
         "field_type": "text",
         "options": null,
         "default_value": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"

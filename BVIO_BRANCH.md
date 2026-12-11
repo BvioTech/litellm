@@ -8,6 +8,12 @@
 
 国内分支使用 `litellm/deploy/docker/Dockerfile`。推送代码后如需发布独立镜像，可在此分支手动运行 Docker Build and Publish，标签为 `litellm-bvio-cn` 和 `sha-<提交 SHA>`。ECR 的 OIDC 信任策略需允许国内分支。旧分支的自动构建继续使用 `litellm-bvio` 标签。
 
+### 阿里云百炼 Qwen-Omni Realtime 全双工实时语音（DashScope）
+
+- 接入路径：`litellm/llms/dashscope/realtime/`（`handler.py`、`transformation.py`），通过 LiteLLM `/v1/realtime` WebSocket 代理对接百炼全双工实时语音模型 `dashscope/qwen3.8-omni-flash-realtime`（中国内地部署配置 `api_base: wss://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime`）。
+- 协议适配：`DashScopeRealtimeNormalizer` 隔离处理平铺 `session.update` 映射、24kHz → 16kHz PCM16 实时降采样、默认音色重映射（`Tina`）、`turn_detection.interrupt_response` 透传、Beta/GA 事件与 `usage` 字段对齐，以及 `conversation.item.create` 客户端自定义 `item.id` 双向回填。
+- 计费与元数据：在模型价格表中注册 `dashscope/qwen3.8-omni-flash-realtime`，并在 `litellm/llms/dashscope/cost_calculator.py` 中将 `realtime` / 音频计费模型路由至 `generic_cost_per_token`。
+
 ## 历史基线与维护记录（v1.100.0）
 
 `litellm-Bvio` 基于官方稳定版 `v1.100.0`（`e4f25265704e2b2c6cf6e81be2e4c5cffff896f4`，2026-09-06 发布）
