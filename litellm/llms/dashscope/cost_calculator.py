@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     billed_cache_read_rate,
     calculate_cache_writing_cost,
     call_context,
+    generic_cost_per_token,
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
 )
@@ -79,6 +80,17 @@ def cost_per_token(
         Tuple[float, float] - (prompt_cost_in_usd, completion_cost_in_usd)
     """
     model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    if model_info.get("mode") == "realtime" or (
+        model_info.get("input_cost_per_audio_token") is not None
+        or model_info.get("output_cost_per_audio_token") is not None
+    ):
+        return generic_cost_per_token(
+            model=model,
+            usage=usage,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            current_time=current_time,
+        )
     breakdown: Final = _extract_token_breakdown(usage)
     quote: Final = NativePrices(model_info, custom_llm_provider).quote(
         breakdown.total_input_tokens, call_context(None, None, None, current_time)

@@ -1659,8 +1659,24 @@ class RealTimeStreaming:
     async def _send_proxy_response_create(self, events: Sequence[str]) -> None:
         if await self._refuses_turn_over_token_limit():
             return
+        patch_fn: Final = (
+            getattr(self._event_normalizer, "patch_outgoing_event", None)
+            if self._event_normalizer is not None
+            else None
+        )
         for event in events:
-            await self._send_to_backend(event)
+            outbound = event
+            if callable(patch_fn):
+                try:
+                    parsed: Final = _decode_json(event)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    patched: Final = patch_fn(parsed)
+                    if patched is None:
+                        continue
+                    outbound = json.dumps(patched)
+            await self._send_to_backend(outbound)
 
     async def _end_session_over_token_limit(self, refusal: TurnRefusal) -> None:
         self._ended_over_token_limit = True
@@ -2649,6 +2665,15 @@ class RealTimeStreaming:
                                 "session": self._event_normalizer.patch_outgoing_session(session),
                             }
                             message = json.dumps(client_event)
+                    elif self._event_normalizer is not None:
+                        patch_event_fn = getattr(self._event_normalizer, "patch_outgoing_event", None)
+                        if callable(patch_event_fn):
+                            patched_event = patch_event_fn(client_event)
+                            if patched_event is None:
+                                continue
+                            if patched_event is not client_event:
+                                client_event = patched_event
+                                message = json.dumps(client_event)
 
                 except (json.JSONDecodeError, AttributeError):
                     pass

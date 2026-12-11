@@ -63,6 +63,11 @@ from ..llms.azure.live.handler import AzureLiveApiBaseMissing, azure_live_upstre
 from ..llms.azure.realtime.handler import AzureOpenAIRealtime, azure_realtime_protocol_for_client
 from ..llms.bedrock.realtime.handler import BedrockRealtime, raise_if_session_committed
 from ..llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, realtime_ssl_for_url
+from ..llms.dashscope.realtime.handler import (
+    DashScopeRealtime,
+    build_dashscope_realtime_headers,
+    resolve_dashscope_realtime_config,
+)
 from ..llms.openai.common_utils import is_openai_backed_api_base
 from ..llms.openai.live.handler import (
     LiveAttach,
@@ -93,6 +98,7 @@ openai_realtime: Final = OpenAIRealtime()
 openai_live_sessions: Final = OpenAILiveSessions()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
+dashscope_realtime: Final = DashScopeRealtime()
 vertex_llm_base: Final = VertexBase()
 base_llm_http_handler = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1193,6 +1199,33 @@ async def _arealtime(
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
         )
+    elif _custom_llm_provider == "dashscope":
+        ds_api_base, ds_api_key = resolve_dashscope_realtime_config(
+            model=model,
+            api_base=api_base,
+            api_key=api_key,
+            dynamic_api_base=dynamic_api_base,
+            dynamic_api_key=dynamic_api_key,
+            litellm_api_base=litellm_params.api_base,
+            litellm_api_key=litellm_params.api_key,
+        )
+        if not ds_api_key:
+            raise ValueError("api_key is required for DashScope realtime calls (set api_key or DASHSCOPE_API_KEY)")
+
+        ds_extra_headers: Final = kwargs.get("extra_headers") or litellm_params.extra_headers
+        await dashscope_realtime.async_realtime(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=ds_api_base,
+            api_key=ds_api_key,
+            client=None,
+            timeout=timeout,
+            query_params=query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+            extra_headers=ds_extra_headers,
+        )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(
             kwargs.get("vertex_credentials")
@@ -1312,6 +1345,15 @@ async def _realtime_health_check_auth_headers(
             api_key=api_key,
             azure_ad_token=azure_ad_token,
         )
+    if custom_llm_provider == "dashscope":
+        if api_key is None:
+            return _EMPTY_AUTH_HEADERS
+        return MappingProxyType(
+            build_dashscope_realtime_headers(
+                api_key=api_key,
+                extra_headers=model_params.get("extra_headers"),
+            )
+        )
     if api_key is None:
         return _EMPTY_AUTH_HEADERS
     return MappingProxyType({"Authorization": f"Bearer {api_key}"})
@@ -1423,6 +1465,27 @@ async def realtime_health_check(
         url = xai_realtime.construct_url(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
         )
+    elif custom_llm_provider == "dashscope":
+        ds_api_base, ds_api_key = resolve_dashscope_realtime_config(
+            model=model,
+            api_base=resolved_api_base,
+            api_key=health_check_api_key,
+        )
+        if not ds_api_key:
+            raise ValueError("api_key is required for DashScope realtime health checks")
+        ds_url: Final = dashscope_realtime.construct_url(api_base=ds_api_base, query_params={"model": model})
+        ds_extra_raw: Final = resolved_params.get("extra_headers")
+        ds_headers: Final = build_dashscope_realtime_headers(
+            ds_api_key,
+            extra_headers=ds_extra_raw if isinstance(ds_extra_raw, Mapping) else None,
+        )
+        async with websockets.connect(
+            ds_url,
+            additional_headers=ds_headers,
+            max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+            ssl=realtime_ssl_for_url(ds_url),
+        ):
+            return True
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):
             raise ValueError(
