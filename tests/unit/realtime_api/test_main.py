@@ -2995,3 +2995,56 @@ async def test_arealtime_calls_ignores_extra_headers_that_are_not_a_mapping(monk
 
     assert captured.values is not None
     assert captured.values["extra_headers"] is None
+
+
+@pytest.mark.asyncio
+async def test_arealtime_dashscope_handshake_with_and_without_extra_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets
+
+    from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+
+    connect_calls: Final[list[tuple[str, Mapping[str, str]]]] = []
+
+    class _FakeConnect:
+        def __init__(self, url: str, additional_headers: Mapping[str, str], **kwargs: object) -> None:
+            connect_calls.append((url, dict(additional_headers)))
+
+        async def __aenter__(self) -> object:
+            return object()
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    async def _noop_forward(self: object) -> None:
+        return None
+
+    monkeypatch.setattr(websockets, "connect", _FakeConnect)
+    monkeypatch.setattr(RealTimeStreaming, "bidirectional_forward", _noop_forward)
+
+    ws: Final = MagicMock()
+    ws.headers = {}
+
+    await realtime_main._arealtime(
+        model="dashscope/qwen3.8-omni-flash-realtime",
+        websocket=ws,
+        api_base="wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+        api_key="sk-test-123",
+    )
+    await realtime_main._arealtime(
+        model="dashscope/qwen3.8-omni-flash-realtime",
+        websocket=ws,
+        api_base="wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+        api_key="sk-test-123",
+        extra_headers={"X-DashScope-WorkSpace": "ws-cn-1", "Host": "bad.example"},
+    )
+
+    assert connect_calls == [
+        (
+            "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+            {"Authorization": "Bearer sk-test-123"},
+        ),
+        (
+            "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+            {"X-DashScope-WorkSpace": "ws-cn-1", "Authorization": "Bearer sk-test-123"},
+        ),
+    ]
