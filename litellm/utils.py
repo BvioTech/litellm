@@ -6412,10 +6412,20 @@ def get_optional_params(
         bedrock_model_info: Final[type[BedrockModelInfo]] = litellm_utils.BedrockModelInfo
         bedrock_base_model: Final = bedrock_model_info.get_base_model(model)
         if bedrock_route == "converse" or bedrock_route == "converse_like":
-            from litellm.llms.bedrock.common_utils import bedrock_capability_model
+            from litellm.llms.bedrock.common_utils import (
+                bedrock_capability_model,
+                normalize_bedrock_opus_output_config_effort,
+            )
+
+            capability_model: Final = bedrock_capability_model(model, base_model)
+            native_output: Final = as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.get("output_config")))
+            if native_output is not None:
+                normalized_output: Final = dict(native_output)
+                normalize_bedrock_opus_output_config_effort(capability_model, normalized_output)
+                passed_params["output_config"] = normalized_output
 
             optional_params = litellm.AmazonConverseConfig().map_openai_params(
-                model=bedrock_capability_model(model, base_model),
+                model=capability_model,
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 drop_params=bool(drop_params),
@@ -11548,6 +11558,10 @@ class ProviderConfigManager:
         model: str,
         provider: LlmProviders | str,
     ) -> BasePassthroughConfig | None:
+        if LlmProviders.OPENROUTER == provider:
+            from litellm.llms.openrouter.decisions.passthrough import OpenRouterDecisionsPassthroughConfig
+
+            return OpenRouterDecisionsPassthroughConfig()
         if LlmProviders.BEDROCK == provider:
             from litellm.llms.bedrock.passthrough.transformation import (
                 BedrockPassthroughConfig,

@@ -3402,6 +3402,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
+        data.update(BaseResponsesAPIConfig.atlascloud_input_overrides(data, api_base))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming
@@ -3610,6 +3611,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
+        data.update(BaseResponsesAPIConfig.atlascloud_input_overrides(data, api_base))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming

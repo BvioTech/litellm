@@ -621,6 +621,8 @@ def retry_after_seconds(error: BaseException) -> float | None:
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
+    from litellm.router_utils.denied_account_block import is_bedrock_account_access_denied
+
     status: Final = getattr(error, "status_code", None)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
@@ -639,6 +641,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "classes": [cls.__name__ for cls in type(error).__mro__],
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
+        "bedrock_account_denied": is_bedrock_account_access_denied(error),
     }
 
 
@@ -2447,6 +2450,12 @@ class RustCore(
                 apply_lar1_routing_strategy(RoutingContext(self), resolved.routing_strategy_args)  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
                 return
             self._selectors.rebuild_default(resolved.routing_strategy_args)
+
+    def block_bedrock_account_denial(self, deployment_id: str, error: object, group: object) -> None:
+        from litellm.router_utils.denied_account_block import block_denied_bedrock_deployment
+
+        if isinstance(error, BaseException):
+            block_denied_bedrock_deployment(self, deployment_id, error, group if isinstance(group, str) else None)
 
     def upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         from litellm.router_deprecated import (
@@ -5411,6 +5420,9 @@ class _Driver:
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
+        shared_deployment: Final = not (request_scoped or exits["outside_deployment"] or exits["caller_scoped"])
+        if shared_deployment and isinstance(attempted_on, str):
+            self._core.block_bedrock_account_denial(attempted_on, error, step.get("model"))
         return {
             **attempt_failure(error),
             "detail": detail,

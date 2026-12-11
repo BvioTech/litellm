@@ -110915,13 +110915,27 @@
         "output_cost_per_token": 0.0,
         "source": "https://openrouter.ai/upstage/solar-decide-flash"
     },
+    "openrouter/typesafe/jev-1.13": {
+        "max_input_tokens": 32000,
+        "input_cost_per_token": 4.2e-08,
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "openrouter",
+        "mode": "decisions",
+        "supported_endpoints": [
+            "/decisions"
+        ],
+        "source": "https://openrouter.ai/typesafe/jev-1.13"
+    },
     "openrouter/~typesafe/jev-latest": {
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "openrouter",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "source": "https://openrouter.ai/~typesafe/jev-latest"
+        "source": "https://openrouter.ai/~typesafe/jev-latest",
+        "supported_endpoints": [
+            "/decisions"
+        ]
     },
     "github_copilot/gpt-6.2-astra": {
         "cache_creation_input_token_cost": 1e-05,

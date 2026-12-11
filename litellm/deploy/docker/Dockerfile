@@ -54,7 +54,7 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 WORKDIR /ui
 
 COPY litellm/ui/litellm-dashboard/package.json litellm/ui/litellm-dashboard/package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
+RUN npm ci --prefer-offline
 
 COPY litellm/ui/litellm-dashboard/ ./
 RUN npm run build
@@ -86,7 +86,7 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     CARGO_HTTP_MULTIPLEXING=false \
     SQLX_OFFLINE=true \
     UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=0 \
+    UV_PYTHON_DOWNLOADS=never \
     PATH="/app/.venv/bin:${PATH}"
 
 # Copy dependency metadata first for layer caching
@@ -104,7 +104,7 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
-    --python python3.13
+    --python /usr/bin/python3.13
 
 # Copy full source tree
 COPY . .
@@ -129,7 +129,7 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
-    --python python3.13
+    --python /usr/bin/python3.13
 
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
 
@@ -152,7 +152,7 @@ RUN apk add --no-cache python-3.13
 ADD --checksum=sha256:4fb1847e28e2be30ba76dac94f02c4903291326516a0f4ba772f6ffb8b25d05c \
     https://github.com/BerriAI/litellm-admin-agent/archive/5661c805ce479a0cf11b842ea133cf8d22cd7e34.tar.gz /tmp/liteadmin.tar.gz
 RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -C /tmp/liteadmin && \
-    uv venv /opt/liteadmin --python python3.13 && \
+    uv venv /opt/liteadmin --python /usr/bin/python3.13 && \
     uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt && \
     uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
 

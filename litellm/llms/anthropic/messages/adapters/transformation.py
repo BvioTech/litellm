@@ -1344,6 +1344,11 @@ class LiteLLMAnthropicMessagesAdapter:
         )
         is_claude_target: Final = self._is_claude_target(model, custom_llm_provider)
 
+        if is_bedrock_target and not thinking and output_effort is not None:
+            native_effort: Final = {k: v for k, v in (output_config or {}).items() if k != "format"}
+            new_kwargs["output_config"] = native_effort  # rebind-ok: the adapter writes the caller-owned output kwargs
+            return
+
         if thinking and is_claude_target:
             new_kwargs["thinking"] = thinking
             if is_bedrock_target:

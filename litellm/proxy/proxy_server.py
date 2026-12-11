@@ -633,6 +633,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     configured_display_names,
     dispatched_model,
     label_entries,
+    sort_model_listing_entries,
     unlisted_alias_targets,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -12808,7 +12809,7 @@ async def _key_model_listing(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    entries: Final = tuple(
+    unsorted_entries: Final = tuple(
         entry
         for entry in alias_listing_entries(
             listed_entries,
@@ -12819,6 +12820,7 @@ async def _key_model_listing(
         )
         if entry[0] not in verdict.hid
     )
+    entries: Final = sort_model_listing_entries(unsorted_entries, llm_router, team_id or user_api_key_dict.team_id)
     return _KeyModelListing(
         rows=tuple(
             _listed_model_info(
@@ -12885,6 +12887,10 @@ async def model_list(
     Use `/model/info` - to get detailed model information, example - pricing, mode, etc.
 
     This is just for compatibility with openai projects like aider.
+
+    Models are ordered by ascending numeric `model_info.sort_order`. Missing, non-numeric,
+    and non-finite values sort last. Ties use the public model ID in ascending order.
+    For a model with multiple deployments, the smallest valid configured value is used.
 
     Query Parameters:
     - return_wildcard_routes: When true, also list wildcard routes such as `openai/*`.
@@ -13010,8 +13016,11 @@ async def model_list(
         # The internal routing key drives the metadata/fallback lookup, while the
         # public name is what the client sees as the model id.
         model_data = []
-        admin_entries: Final = await _entries_kept_by_listing_callbacks(
+        unsorted_admin_entries: Final = await _entries_kept_by_listing_callbacks(
             TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
+        )
+        admin_entries: Final = sort_model_listing_entries(
+            unsorted_admin_entries, llm_router, team_id or user_api_key_dict.team_id
         )
         for response_id, lookup_id in admin_entries:
             model_info = create_model_info_response(
@@ -19814,7 +19823,7 @@ async def model_group_info(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
-    requested_entries: Final = tuple(
+    unsorted_groups: Final = tuple(
         entry
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
@@ -19825,6 +19834,9 @@ async def model_group_info(
             _describable_model_groups(kept_entries, blocked_names, user_api_key_dict, None, verdict.kept_alias_targets),
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
+    )
+    requested_entries: Final = sort_model_listing_entries(
+        unsorted_groups, llm_router, user_api_key_dict.team_id, public_names=internal_to_public
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
     groups_by_lookup_id: Final = MappingProxyType(

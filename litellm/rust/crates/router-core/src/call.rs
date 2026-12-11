@@ -1139,7 +1139,6 @@ impl<H: RouterHost> Call<'_, H> {
                 self.log_retry(level, retry, &failed.error);
             }
             let healthy_deployments = self.healthy_deployments(level, &counting).await;
-            let healthy = healthy_deployments.len();
             // A pick's error is retried as Python's loop retries any exception: a retry policy
             // keeps going, else `should_retry_this_error` decides (it raises when nothing is
             // healthy).
@@ -1154,6 +1153,18 @@ impl<H: RouterHost> Call<'_, H> {
                 && !inputs.failed_ids.contains(id)
             {
                 inputs.failed_ids.push(id.clone());
+            }
+            if failure.bedrock_account_denied
+                && let Some(id) = refused_by
+            {
+                inputs.denied_ids.push(id.clone());
+            }
+            let healthy = healthy_deployments
+                .iter()
+                .filter(|d| !inputs.denied_ids.contains(&d.id))
+                .count();
+            if failure.bedrock_account_denied && healthy == 0 {
+                return Err(refused_or(refusal, failed));
             }
             let provider_refused_window =
                 failure.is_a("ContextWindowExceededError") && failed.error.attempt().is_some();

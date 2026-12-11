@@ -142,11 +142,11 @@ async def _v1_models(user_api_key_dict: UserAPIKeyAuth, request: Request | None 
 
 
 @pytest.mark.asyncio
-async def test_v1_models_lists_team_alias_next_to_its_target_in_both_shapes(router: Router) -> None:
+async def test_v1_models_sorts_team_alias_by_public_id_in_both_shapes(router: Router) -> None:
     caller = _team_member(team_model_aliases={"claude-sonnet-4-5": "gpt-4.1-mini"})
 
-    assert await _v1_models(caller) == ["gpt-4.1-mini", "team-chat", "claude-sonnet-4-5"]
-    assert await _v1_models(caller, request=_anthropic_request()) == ["gpt-4.1-mini", "team-chat", "claude-sonnet-4-5"]
+    assert await _v1_models(caller) == ["claude-sonnet-4-5", "gpt-4.1-mini", "team-chat"]
+    assert await _v1_models(caller, request=_anthropic_request()) == ["claude-sonnet-4-5", "gpt-4.1-mini", "team-chat"]
 
 
 @pytest.mark.asyncio
@@ -161,14 +161,14 @@ async def test_claude_code_picker_lists_the_alias_under_its_own_name(router: Rou
 async def test_v1_models_lists_key_alias_and_hides_alias_to_a_model_the_caller_cannot_list(router: Router) -> None:
     caller = _team_member(aliases={"mini": "gpt-4.1-mini", "big": "gpt-4.1"})
 
-    assert await _v1_models(caller) == ["gpt-4.1-mini", "team-chat", "mini"]
+    assert await _v1_models(caller) == ["gpt-4.1-mini", "mini", "team-chat"]
 
 
 @pytest.mark.asyncio
 async def test_v1_models_resolves_a_team_alias_through_the_key_alias_like_chat_completions_does(router: Router) -> None:
     caller = _team_member(team_model_aliases={"fast": "mid"}, aliases={"fast": "gpt-4.1", "mid": "gpt-4.1-mini"})
 
-    assert await _v1_models(caller) == ["gpt-4.1-mini", "team-chat", "fast", "mid"]
+    assert await _v1_models(caller) == ["fast", "gpt-4.1-mini", "mid", "team-chat"]
     response = await proxy_server.model_info(model_id="fast", user_api_key_dict=caller)
     assert response["id"] == "fast"
 
@@ -177,7 +177,7 @@ async def test_v1_models_resolves_a_team_alias_through_the_key_alias_like_chat_c
 async def test_v1_models_skips_only_the_malformed_alias_entries(router: Router) -> None:
     caller = _team_member(team_model_aliases={"claude-sonnet-4-5": 5, "fast": "gpt-4.1-mini"})
 
-    assert await _v1_models(caller) == ["gpt-4.1-mini", "team-chat", "fast"]
+    assert await _v1_models(caller) == ["fast", "gpt-4.1-mini", "team-chat"]
 
 
 @pytest.mark.asyncio
@@ -204,7 +204,7 @@ async def test_v1_models_by_id_resolves_an_alias_named_like_an_undiscoverable_mo
 ) -> None:
     caller = _team_member(aliases={"hidden": "gpt-4.1-mini"}, models=["gpt-4.1-mini", "model_name_team1_abc", "hidden"])
 
-    assert await _v1_models(caller) == ["gpt-4.1-mini", "team-chat", "hidden"]
+    assert await _v1_models(caller) == ["gpt-4.1-mini", "hidden", "team-chat"]
     target = await proxy_server.model_info(model_id="gpt-4.1-mini", user_api_key_dict=caller)
     response = await proxy_server.model_info(model_id="hidden", user_api_key_dict=caller)
     assert response == {**target, "id": "hidden"}
@@ -290,9 +290,9 @@ async def test_listed_alias_keeps_its_own_display_name_in_the_anthropic_and_code
     anthropic = await proxy_server.model_list(user_api_key_dict=caller, request=_anthropic_request())
     assert {row["id"]: row["display_name"] for row in anthropic["data"]} == {"gpt-4.1": "GPT 4.1", "fast": "fast"}
     codex = await proxy_server.model_list(user_api_key_dict=caller, request=None, client_version="0.200.0")
-    target, alias = json.loads(codex.body)["models"]
+    alias, target = json.loads(codex.body)["models"]
     assert (target["display_name"], alias["display_name"]) == ("GPT 4.1", "fast")
-    assert {**alias, "slug": "gpt-4.1", "display_name": "GPT 4.1", "priority": 0} == target
+    assert {**alias, "slug": "gpt-4.1", "display_name": "GPT 4.1", "priority": 1} == target
 
 
 @pytest.mark.asyncio

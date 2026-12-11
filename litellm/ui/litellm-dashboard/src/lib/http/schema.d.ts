@@ -11808,6 +11808,10 @@ export interface paths {
          *
          *     This is just for compatibility with openai projects like aider.
          *
+         *     Models are ordered by ascending numeric `model_info.sort_order`. Missing, non-numeric,
+         *     and non-finite values sort last. Ties use the public model ID in ascending order.
+         *     For a model with multiple deployments, the smallest valid configured value is used.
+         *
          *     Query Parameters:
          *     - return_wildcard_routes: When true, also list wildcard routes such as `openai/*`.
          *                     Defaults to `general_settings.return_wildcard_routes`, and an explicit
@@ -23446,6 +23450,10 @@ export interface paths {
          * @description Use `/model/info` - to get detailed model information, example - pricing, mode, etc.
          *
          *     This is just for compatibility with openai projects like aider.
+         *
+         *     Models are ordered by ascending numeric `model_info.sort_order`. Missing, non-numeric,
+         *     and non-finite values sort last. Ties use the public model ID in ascending order.
+         *     For a model with multiple deployments, the smallest valid configured value is used.
          *
          *     Query Parameters:
          *     - return_wildcard_routes: When true, also list wildcard routes such as `openai/*`.

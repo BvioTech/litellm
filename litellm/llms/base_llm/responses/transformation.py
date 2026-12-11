@@ -56,7 +56,33 @@ def _strip_custom_tool_call_namespace(request_input: object) -> object:
     return request_input if items is None else [_without_custom_tool_call_namespace(item) for item in items]
 
 
+def _without_cache_breakpoint(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or "prompt_cache_breakpoint" not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
+
+
+def _atlascloud_input_item(item: object) -> object:
+    fields: Final = as_str_mapping(item)
+    if fields is None:
+        return item
+    return {
+        key: [_without_cache_breakpoint(block) for block in blocks]
+        if key in ("content", "output") and (blocks := as_object_list(value)) is not None
+        else value
+        for key, value in fields.items()
+    }
+
+
 class BaseResponsesAPIConfig(ABC):
+    @staticmethod
+    def atlascloud_input_overrides(data: Mapping[str, object], api_base: str) -> Mapping[str, object]:
+        items: Final = as_object_list(data.get("input"))
+        if items is None or httpx.URL(api_base).host != "api.atlascloud.ai":
+            return {}
+        return {"input": [_atlascloud_input_item(item) for item in items]}
+
     def __init__(self):
         pass
 

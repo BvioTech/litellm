@@ -289,6 +289,7 @@ fn skips_cooldown_logic(
         .provider_default_deployment_ids
         .contains(&deployment.id);
     caller_owned
+        || failure.bedrock_account_denied
         || cooldown.is_zero()
         || settings.disable_cooldowns
         || !status_cools

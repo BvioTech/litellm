@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import ORJSONResponse  # pyright: ignore[reportDeprecated]  # required endpoint contract
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -20,6 +20,7 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
 )
 from litellm.types.extraction import ExtractionRequest, ExtractionRequestBody, ExtractionResponse
+from litellm.types.llms.openrouter import OpenRouterDecisionsRequest
 
 router: Final = APIRouter()
 _REQUEST_DATA_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
@@ -188,6 +189,7 @@ async def _process_decisions(
         TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
     ),
     route_type: _RouteType,
+    request_data: Mapping[str, JsonValue] | None = None,
 ) -> object:
     from litellm.proxy.proxy_server import (
         general_settings as proxy_general_settings,
@@ -211,7 +213,9 @@ async def _process_decisions(
     )
 
     api_name: Final[_ApiName] = "Extraction" if route_type == "aextraction" else "Decisions"
-    data: Final = await _request_data(request, user_api_key_dict, api_name)
+    data: Final = (
+        request_data if request_data is not None else await _request_data(request, user_api_key_dict, api_name)
+    )
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
@@ -294,6 +298,51 @@ async def systemone(
     )
 
 
+async def _legacy_openrouter_decisions(
+    body: OpenRouterDecisionsRequest, request: Request, fastapi_response: Response, user_api_key_dict: UserAPIKeyAuth
+) -> Response:
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy settings are dynamically initialized
+        llm_router,
+        proxy_config,
+        proxy_logging_obj,
+        select_data_generator,  # pyright: ignore[reportUnknownVariableType]  # shared streaming helper is untyped
+        version,
+    )
+
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={
+            "model": body.model,
+            "method": "POST",
+            "endpoint": "decisions",
+            "_required_custom_llm_provider": "openrouter",
+            "passthrough_on_no_deployment": False,
+            "json": body.model_dump(mode="json", by_alias=True, exclude_unset=True),
+            "user": body.user,
+        }
+    )
+    try:
+        return await processor.base_passthrough_process_llm_request(  # pyright: ignore[reportUnknownMemberType]  # existing shared processor accepts dynamic provider payloads
+            request=request,
+            fastapi_response=fastapi_response,
+            user_api_key_dict=user_api_key_dict,
+            proxy_logging_obj=proxy_logging_obj,
+            llm_router=llm_router,
+            general_settings=general_settings,
+            proxy_config=proxy_config,
+            select_data_generator=select_data_generator,
+            version=version,
+        )
+    except Exception as exc:  # noqa: BLE001  # translate provider failures into the proxy HTTP response
+        raise await processor.handle_llm_api_exception(  # pyright: ignore[reportPrivateUsage]  # shared proxy error translation has no public entry point
+            e=exc,
+            user_api_key_dict=user_api_key_dict,
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
+        )
+
+
+@router.post("/alpha/decisions", include_in_schema=False, dependencies=[Depends(user_api_key_auth)])
 @router.post(
     "/v1/decisions",
     dependencies=[Depends(user_api_key_auth)],
@@ -329,12 +378,20 @@ async def decisions(
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """
+    data: Final = await _request_data(request, user_api_key_dict, "Decisions")
+    if request.url.path.endswith("/alpha/decisions") or ("state" in data and "input" not in data):
+        try:
+            legacy: Final = OpenRouterDecisionsRequest.model_validate(data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors(include_context=False, include_input=False)) from exc
+        return await _legacy_openrouter_decisions(legacy, request, fastapi_response, user_api_key_dict)
     return await _process_decisions(
         request=request,
         fastapi_response=fastapi_response,
         user_api_key_dict=user_api_key_dict,
         body_adapter=_OPENAI_DECISION_REQUEST_BODY_ADAPTER,
         route_type="adecisions",
+        request_data=data,
     )
 
 

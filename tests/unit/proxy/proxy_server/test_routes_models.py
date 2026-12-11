@@ -43,6 +43,58 @@ def _stub_model_info_response(model_id: str = "gpt-4", provider: str = "openai")
     }
 
 
+@pytest.mark.parametrize("path", ["/v1/models", "/models"])
+@pytest.mark.parametrize("scope", [None, "expand"])
+@pytest.mark.parametrize("anthropic", [False, True])
+def test_model_listing_sort_only_changes_order_and_preserves_metadata_and_response_format(
+    client, auth_as, model_listing_sort_router, path, scope, anthropic
+):
+    params: Final = {"include_metadata": "true", **({"scope": scope} if scope else {})}
+    headers: Final = {"anthropic-version": "2023-06-01"} if anthropic else {}
+    expected: Final = ["alpha", "beta", "zeta", "missing"]
+    with auth_as():
+        response: Final = client.get(path, params=params, headers=headers)
+        repeated: Final = client.get(path, params=params, headers=headers)
+    assert response.status_code == repeated.status_code == 200, response.text
+    assert [row["id"] for row in response.json()["data"]] == expected
+    assert repeated.json() == response.json()
+    if anthropic:
+        assert response.json()["first_id"] == expected[0]
+        assert response.json()["last_id"] == expected[-1]
+    else:
+        assert response.json()["object"] == "list"
+        assert response.json()["data"][0]["metadata"] == {"fallbacks": ["zeta"]}
+    assert model_listing_sort_router.registry().names() == ["zeta", "alpha", "beta", "missing"]
+
+
+@pytest.mark.parametrize("scope", [None, "expand"])
+def test_model_listing_sort_updates_codex_priorities_in_listing_order(
+    client, auth_as, model_listing_sort_router, scope
+):
+    with auth_as():
+        response: Final = client.get(
+            "/v1/models",
+            params={
+                "client_version": "0.159.3",
+                **({"scope": scope} if scope else {}),
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert [(row["slug"], row["priority"]) for row in response.json()["models"]] == [
+        ("alpha", 0),
+        ("beta", 1),
+        ("zeta", 2),
+        ("missing", 3),
+    ]
+
+
+def test_model_listing_sort_keeps_key_access_restrictions(client, auth_as, model_listing_sort_router):
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["zeta", "alpha"]):
+        response: Final = client.get("/v1/models")
+    assert response.status_code == 200, response.text
+    assert [row["id"] for row in response.json()["data"]] == ["alpha", "zeta"]
+
+
 @pytest.fixture
 def patched_models(monkeypatch):
     """Stub router + utility helpers used by the /models routes."""
@@ -131,9 +183,9 @@ def test_get_models_anthropic_format_when_header_present(client, auth_as, patche
     body = response.json()
     assert "object" not in body
     assert body["has_more"] is False
-    assert body["first_id"] == "gpt-4"
-    assert body["last_id"] == "claude-sonnet"
-    assert [m["id"] for m in body["data"]] == ["gpt-4", "claude-sonnet"]
+    assert body["first_id"] == "claude-sonnet"
+    assert body["last_id"] == "gpt-4"
+    assert [m["id"] for m in body["data"]] == ["claude-sonnet", "gpt-4"]
     for entry in body["data"]:
         assert entry["type"] == "model"
         assert entry["display_name"] == entry["id"]
@@ -162,7 +214,7 @@ def test_anthropic_format_exposes_token_limits(client, auth_as, patched_models, 
         response = client.get(path, headers={"anthropic-version": "2023-06-01"})
 
     assert response.status_code == 200
-    gpt_4, claude = response.json()["data"]
+    claude, gpt_4 = response.json()["data"]
     assert claude["max_input_tokens"] == 200000
     assert claude["max_tokens"] == 64000
     assert "max_output_tokens" not in claude
@@ -198,7 +250,7 @@ def test_anthropic_format_carries_router_configured_token_limits(client, auth_as
         response = client.get(path, headers={"anthropic-version": "2023-06-01"})
 
     assert response.status_code == 200
-    gpt_4, claude = response.json()["data"]
+    claude, gpt_4 = response.json()["data"]
     assert (gpt_4["max_input_tokens"], gpt_4["max_tokens"]) == (300000, 32000)
     assert (claude["max_input_tokens"], claude["max_tokens"]) == (500000, 4096)
 
@@ -258,13 +310,13 @@ def test_anthropic_format_uses_configured_display_name(client, auth_as, patched_
         openai_response = client.get(path)
 
     assert anthropic_response.status_code == 200
-    gpt_4, claude = anthropic_response.json()["data"]
+    claude, gpt_4 = anthropic_response.json()["data"]
     assert (gpt_4["id"], gpt_4["display_name"]) == ("gpt-4", "Kimi K3")
     assert (claude["id"], claude["display_name"]) == ("claude-sonnet", "claude-sonnet")
 
     assert openai_response.status_code == 200
     openai_models = openai_response.json()["data"]
-    assert [m["id"] for m in openai_models] == ["gpt-4", "claude-sonnet"]
+    assert [m["id"] for m in openai_models] == ["claude-sonnet", "gpt-4"]
     assert all("display_name" not in m for m in openai_models)
 
 
@@ -505,11 +557,11 @@ def test_anthropic_format_lists_claude_code_view_ids_for_claude_code(
     assert response.status_code == 200
     body = response.json()
     assert [(m["id"], m["display_name"]) for m in body["data"]] == [
-        ("claude-router-6770742d34", "gpt-4"),
         ("claude-sonnet[1m]", "claude-sonnet"),
+        ("claude-router-6770742d34", "gpt-4"),
     ]
-    assert (body["first_id"], body["last_id"]) == ("claude-router-6770742d34", "claude-sonnet[1m]")
-    assert [row["source_model"] for row in body["data"]] == ["gpt-4", "claude-sonnet"]
+    assert (body["first_id"], body["last_id"]) == ("claude-sonnet[1m]", "claude-router-6770742d34")
+    assert [row["source_model"] for row in body["data"]] == ["claude-sonnet", "gpt-4"]
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
@@ -521,7 +573,7 @@ def test_anthropic_format_keeps_served_ids_for_other_anthropic_clients(client, a
         )
 
     assert response.status_code == 200
-    assert [m["id"] for m in response.json()["data"]] == ["gpt-4", "claude-sonnet"]
+    assert [m["id"] for m in response.json()["data"]] == ["claude-sonnet", "gpt-4"]
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
@@ -539,8 +591,8 @@ def test_codex_format_when_client_version_present(client, auth_as, patched_model
     body = codex_response.json()
     assert list(body) == ["models"]
     assert [(m["slug"], m["display_name"], m["priority"]) for m in body["models"]] == [
-        ("gpt-4", "gpt-4", 0),
-        ("claude-sonnet", "claude-sonnet", 1),
+        ("claude-sonnet", "claude-sonnet", 0),
+        ("gpt-4", "gpt-4", 1),
     ]
     assert all(m["base_instructions"] and m["visibility"] == "list" for m in body["models"])
 
@@ -575,7 +627,7 @@ def test_codex_format_carries_configured_service_tiers(client, auth_as, patched_
         codex_response = client.get(path, params={"client_version": "0.159.3"})
         openai_response = client.get(path)
 
-    gpt_4, claude = codex_response.json()["models"]
+    claude, gpt_4 = codex_response.json()["models"]
     assert gpt_4["service_tiers"] == [
         {"id": "ultrafast", "name": "Ultrafast", "description": "Sends service_tier=ultrafast upstream"}
     ]

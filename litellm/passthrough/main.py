@@ -16,6 +16,7 @@ import httpx
 from httpx._types import CookieTypes, QueryParamTypes, RequestContent, RequestFiles
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig, PassthroughStreamCollector
@@ -28,6 +29,13 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
+
+
+def _validate_required_provider(model: str, provider: str, kwargs: Mapping[str, object]) -> None:
+    if kwargs.get("_required_custom_llm_provider") == "openrouter" and provider != "openrouter":
+        from litellm.exceptions import BadRequestError
+
+        raise BadRequestError(message="This endpoint requires provider openrouter", model=model, llm_provider=provider)
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
@@ -330,12 +338,15 @@ async def allm_passthrough_route(
         loop: Final = asyncio.get_event_loop()
         kwargs["allm_passthrough_route"] = True
 
-        model, custom_llm_provider, api_key, api_base = get_llm_provider(
+        model, custom_llm_provider, dynamic_key, dynamic_base = get_llm_provider(
             model=model,
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
             api_key=api_key,
         )
+        api_key = dynamic_key or api_key
+        api_base = dynamic_base or api_base
+        _validate_required_provider(model, custom_llm_provider, kwargs)
 
         from litellm.types.utils import LlmProviders
         from litellm.utils import ProviderConfigManager
@@ -470,14 +481,19 @@ def llm_passthrough_route(
 
     litellm_logging_obj: Final = cast(LiteLLMLoggingObj, kwargs.get("litellm_logging_obj"))
 
-    model, custom_llm_provider, api_key, api_base = get_llm_provider(
+    model, custom_llm_provider, dynamic_key, dynamic_base = get_llm_provider(
         model=model,
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
     )
+    api_key = dynamic_key or api_key
+    api_base = dynamic_base or api_base
+    _validate_required_provider(model, custom_llm_provider, kwargs)
 
-    litellm_params_dict: Final = get_litellm_params(api_key=api_key, api_base=api_base, **kwargs)
+    litellm_params_dict: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: providers take a dict
+        api_key=api_key, api_base=api_base, **kwargs
+    )
 
     if client is None:
         from litellm.llms.custom_httpx.http_handler import (
@@ -554,6 +570,7 @@ def llm_passthrough_route(
         forward_headers=False,
     )
 
+    body_fields: Final = as_str_mapping(json)
     _request_data: dict[str, object] | None = (
         data if isinstance(data, dict) else (json if isinstance(json, dict) else None)
     )
@@ -566,8 +583,8 @@ def llm_passthrough_route(
     )
 
     ## SWAP MODEL IN JSON BODY [TODO: REFACTOR TO A provider_config.transform_request method]
-    if json and isinstance(json, dict) and "model" in json:
-        json["model"] = model
+    if body_fields is not None and "model" in body_fields:
+        json = {**body_fields, "model": model}
 
     request: Final = client.client.build_request(
         method=method,

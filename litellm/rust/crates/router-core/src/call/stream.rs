@@ -405,7 +405,6 @@ impl<H: RouterHost> Call<'_, H> {
                 (c.healthy.into_iter().take(healthy).collect::<Vec<_>>(), all)
             })
             .unwrap_or_default();
-        let healthy = healthy_deployments.len();
         let mut inputs = SelectInputs {
             target_order: target.order,
             excluded_ids: target.excluded.clone(),
@@ -425,6 +424,11 @@ impl<H: RouterHost> Call<'_, H> {
             .failed_deployment_id
             .as_deref()
             .or(origin.deployment_id.as_deref());
+        if failure.bedrock_account_denied
+            && let Some(id) = refused_by
+        {
+            inputs.denied_ids.push(id.to_owned());
+        }
         let mut untried = match refused_by {
             Some(refused) if refusal.is_some() => {
                 self.refuse(&level, group, refused, &mut inputs).await
@@ -439,6 +443,13 @@ impl<H: RouterHost> Call<'_, H> {
                 break;
             };
             if last.ends_retries() {
+                break;
+            }
+            let healthy = healthy_deployments
+                .iter()
+                .filter(|d| !inputs.denied_ids.contains(&d.id))
+                .count();
+            if last.bedrock_account_denied && healthy == 0 {
                 break;
             }
             let step = level.retry_step(
@@ -492,6 +503,11 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 inputs.failed_ids.push(id.clone());
             }
+            if failure.bedrock_account_denied
+                && let Some(id) = failed_on
+            {
+                inputs.denied_ids.push(id.clone());
+            }
             let refused = refuses(failure);
             if refused {
                 refusal = refusal.or_else(|| context_window_refusal(&failed));
@@ -502,7 +518,9 @@ impl<H: RouterHost> Call<'_, H> {
             }
             // `_stream_fallback_error_for_raised`: a status the pre-stream retry rule would not
             // retry ends the retries with that failure.
-            let stop = !refused && failure.status.is_some_and(|s| !should_retry_status(s));
+            let stop = !refused
+                && !failure.bedrock_account_denied
+                && failure.status.is_some_and(|s| !should_retry_status(s));
             newest = failed;
             if stop {
                 break;

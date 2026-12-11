@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 
 
 _STREAMING_DELTA_TYPES: Final = frozenset(get_args(StreamingContentBlockDeltaType))
+_VISIBLE_DELTA_TYPES: Final = frozenset({"text_delta", "input_json_delta"})
 _SSE_EVENT: Final = TypeAdapter(Mapping[str, object])
 _THINKING_BLOCK: Final[TypeAdapter[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = TypeAdapter(
     ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock
@@ -743,6 +744,8 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         self._refusal_text: str = ""
         self._paused_turn: bool = False
         self._claude_refusal_stop_details: AnthropicStopDetails | None = None
+        self.emitted_visible_delta: bool = False
+        self.warned_no_visible_output: bool = False
         self.sent_compaction_block: bool = False
         # Per-phase flags so the compaction block's start/delta/stop events
         # are emitted (and the public state machine is advanced) in
@@ -838,6 +841,47 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         augmented["context_management"] = ContextManagementResponse(applied_edits=list(self.applied_edits))
         return augmented
 
+    def _visible_delta_gate(self, processed_chunk: Mapping[str, object]) -> bool:
+        """``_delta_has_content`` plus bookkeeping for the empty-turn warning.
+
+        Returns that method's boolean unchanged. A True result guarantees
+        ``delta`` is a dict typed with a ``StreamingContentBlockDeltaType``, so
+        the visibility check needs no further guarding.
+        """
+        has_content: Final = self._delta_has_content(processed_chunk)
+        # A queued tool_use start is visible even when the tool has no arguments.
+        if self.current_content_block_type == "tool_use" or (
+            has_content and (as_str_mapping(processed_chunk.get("delta")) or {}).get("type") in _VISIBLE_DELTA_TYPES
+        ):
+            self.emitted_visible_delta = True
+        return has_content
+
+    def _warn_if_no_visible_output(self, message_delta_chunk: MessageBlockDelta) -> None:
+        """Log once when a stream ends without any client-visible content block.
+
+        Anthropic clients render only ``text`` and ``tool_use``, and Bedrock
+        Converse returns reasoning as a signature with no plaintext. So a turn
+        cut off by a guardrail, or one whose reasoning ate the whole budget,
+        reaches the client as a blank reply with no error on either side. This
+        line is the only trace that distinguishes the two — ``output_tokens``
+        alone cannot.
+        """
+        if self.warned_no_visible_output or self.emitted_visible_delta:
+            return
+        self.warned_no_visible_output = True
+
+        delta: Final = message_delta_chunk.get("delta") or {}
+        usage: Final = message_delta_chunk.get("usage") or {}
+        verbose_logger.warning(
+            "Anthropic Adapter - stream produced no client-visible content block; "
+            "the client will render an empty reply "
+            "(model=%s, stop_reason=%s, output_tokens=%s, last_block_type=%s)",
+            self.model,
+            delta.get("stop_reason"),
+            usage.get("output_tokens"),
+            self.current_content_block_type,
+        )
+
     def _augment_message_delta_usage(self, message_delta_chunk: MessageBlockDelta) -> MessageBlockDelta:
         """Attach polyfill compaction iteration usage to the final message_delta.
 
@@ -845,6 +889,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         held-chunk flush path stays in sync with the merge path's guarantee
         when ``self.applied_edits`` is non-empty.
         """
+        self._warn_if_no_visible_output(message_delta_chunk)
         message_delta_chunk = self._ensure_context_management_attached(message_delta_chunk)
         if self.iterations_usage is None:
             return message_delta_chunk
@@ -1118,13 +1163,13 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
                     # 3. If the trigger chunk carries delta content, queue it
                     # so the first delta of the new block is not silently dropped.
-                    if self._delta_has_content(processed_chunk):
+                    if self._visible_delta_gate(processed_chunk):
                         self.chunk_queue.append(processed_chunk)
 
                     self.sent_content_block_finish = False
                     return self.chunk_queue.popleft()
 
-                if processed_chunk["type"] == "content_block_delta" and not self._delta_has_content(processed_chunk):
+                if processed_chunk["type"] == "content_block_delta" and not self._visible_delta_gate(processed_chunk):
                     # A tool_use block opens with empty arguments (Bedrock Converse's
                     # ``contentBlockStart``, OpenAI's ``arguments: ""``), so flush the
                     # block start queued above instead of waiting for the next upstream
@@ -1342,14 +1387,14 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
                         # 3. If the trigger chunk carries delta content, queue it
                         # so the first delta of the new block is not silently dropped.
-                        if self._delta_has_content(processed_chunk):
+                        if self._visible_delta_gate(processed_chunk):
                             self.chunk_queue.append(processed_chunk)
 
                         # Reset state for new block
                         self.sent_content_block_finish = False
                         return self.chunk_queue.popleft()
 
-                    if processed_chunk["type"] == "content_block_delta" and not self._delta_has_content(
+                    if processed_chunk["type"] == "content_block_delta" and not self._visible_delta_gate(
                         processed_chunk
                     ):
                         # See ``__next__``: flush the queued block start (issue #32004).

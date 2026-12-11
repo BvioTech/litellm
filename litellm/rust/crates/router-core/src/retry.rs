@@ -76,6 +76,9 @@ pub struct RetryContext {
 
 /// `should_retry_this_error`, as a predicate: `false` where Python raises the error.
 pub fn should_retry(failure: &AttemptError, ctx: RetryContext) -> bool {
+    if failure.bedrock_account_denied {
+        return ctx.all > 1 && ctx.healthy > 0;
+    }
     if failure.is_a("ContextWindowExceededError") {
         return !ctx.has_context_window_fallbacks && ctx.untried > 0;
     }

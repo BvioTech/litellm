@@ -1195,7 +1195,7 @@ def _generic_attempt(
     model_name: Final = str(data.get("model"))
     provider: Final = _generic_provider(data)
     endpoint: Final = kwargs.get("endpoint")
-    if endpoint:
+    if endpoint and kwargs.get("_required_custom_llm_provider") != "openrouter":
         kwargs["endpoint"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
             replace_path_segment(
                 str(endpoint), requested, _passthrough_route_model_id(core, model_name, provider, kwargs)
@@ -1833,7 +1833,9 @@ class RustEndpoints:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "client"
                 ] = client
-            return await self._ageneric(plan, kwargs, passthrough=True)
+            return await self._ageneric(
+                plan, kwargs, passthrough=kwargs.pop("passthrough_on_no_deployment", True) is True
+            )
         return await self._ageneric(plan, kwargs)
 
     async def generic(self, plan: Plan, request: Mapping[str, object]) -> object:

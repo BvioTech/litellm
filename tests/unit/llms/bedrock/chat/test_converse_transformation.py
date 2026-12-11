@@ -689,16 +689,13 @@ def test_application_profile_arn_drops_disabled_thinking_when_base_model_always_
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking_becomes_a_budget(
-    respx_mock: respx.Router, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+def test_application_profile_arn_without_base_model_forwards_explicit_adaptive_thinking(
+    respx_mock: respx.Router, local_model_cost_map: None
 ) -> None:
-    with caplog.at_level("WARNING"):
-        fields: Final = _routed_profile_request_fields(respx_mock, {}, {}, {"type": "adaptive"})
+    thinking: Final = {"type": "adaptive", "display": "summarized"}
+    fields: Final = _routed_profile_request_fields(respx_mock, {}, {}, thinking)
 
-    assert fields["thinking"]["type"] == "enabled"
-    assert any(
-        _PROFILE_ARN in record.getMessage() and "`base_model`" in record.getMessage() for record in caplog.records
-    )
+    assert fields["thinking"] == thinking
 
 
 _CACHED_FOR_AN_HOUR: Final = {"type": "ephemeral", "ttl": "1h"}

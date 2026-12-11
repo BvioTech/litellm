@@ -153,6 +153,9 @@ class RustHealthCallbacks:
     ) -> Mapping[str, object]:
         raise NotImplementedError
 
+    def block_bedrock_account_denial(self, deployment_id: str, error: object, group: object) -> None:
+        raise NotImplementedError
+
     def _sync_allowed_fails(self) -> None:
         raise NotImplementedError
 
@@ -511,6 +514,8 @@ class RustHealthCallbacks:
         failure: Final = {**described, **exits, "status": failure_status(exception_status)}
         metadata: Final[object] = core_helpers.get_litellm_metadata_from_kwargs(dict(kwargs))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # an untyped helper's dict
         group: Final = (as_str_mapping(metadata) or {}).get("model_group")  # pyright: ignore[reportUnknownArgumentType]  # read as a mapping
+        if not exits["outside_deployment"] and not exits["caller_scoped"]:
+            self.block_bedrock_account_denial(str(deployment_id), exception, group)
         usage_model: Final = (as_str_mapping(metadata) or {}).get("deployment")  # pyright: ignore[reportUnknownArgumentType]  # see above
         return self._handle.report_failure(
             str(deployment_id),

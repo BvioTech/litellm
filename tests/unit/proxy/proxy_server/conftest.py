@@ -34,6 +34,30 @@ _OffloadResult = TypeVar("_OffloadResult")
 
 
 @pytest.fixture
+def model_listing_sort_router(monkeypatch: pytest.MonkeyPatch) -> Router:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+                "model_info": {"id": f"{name}-id", "sort_order": rank},
+            }
+            for name, rank in (("zeta", 10), ("alpha", 2), ("beta", 2), ("missing", None))
+        ],
+        fallbacks=[{"alpha": ["zeta"]}],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.registry().deployments())
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    return router
+
+
+@pytest.fixture
 def failure_fields_executor(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
     original_offload: Final = proxy_utils.offload_token_count
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="failure-fields-test") as executor:

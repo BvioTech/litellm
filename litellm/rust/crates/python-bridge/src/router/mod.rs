@@ -1407,6 +1407,9 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
     failure.answered_tokens = item::<u32>(outcome, "answered_tokens")?.unwrap_or(0);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
+    failure.bedrock_account_denied = !failure.outside_deployment
+        && !failure.caller_scoped
+        && item::<bool>(outcome, "bedrock_account_denied")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
         .into_iter()

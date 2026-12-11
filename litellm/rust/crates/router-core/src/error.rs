@@ -455,6 +455,7 @@ pub struct AttemptError {
     /// (`is_agentic_followup_failure`): never retried, since a retry reruns every paid round. The
     /// failure keeps its own class, which decides its fallbacks and cooldown as for any failure.
     pub agentic_followup: bool,
+    pub bedrock_account_denied: bool,
     /// A file or batch create the provider may already hold (`is_create_that_may_already_exist`):
     /// neither retried nor sent to a fallback, since either sends the create again.
     pub create_may_exist: bool,
@@ -487,6 +488,7 @@ impl AttemptError {
             recorded: false,
             names_provider: false,
             agentic_followup: false,
+            bedrock_account_denied: false,
             create_may_exist: false,
             outside_deployment: false,
             caller_scoped: false,

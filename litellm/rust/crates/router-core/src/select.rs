@@ -130,6 +130,8 @@ pub(crate) struct SelectInputs {
     /// A weighted failover hop's `_excluded_deployment_ids`: never picked.
     pub excluded_ids: Arc<[String]>,
     pub refused_ids: Vec<String>,
+    /// Account denials observed after this call took its registry snapshot.
+    pub denied_ids: Vec<String>,
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
     /// deployments, which `_async_get_healthy_deployments` counts when deciding whether to retry.
     pub count_only: bool,
@@ -521,7 +523,7 @@ impl<H: RouterHost> Call<'_, H> {
                 });
             }
         }
-        healthy.retain(|d| !d.model_info.blocked);
+        healthy.retain(|d| !d.model_info.blocked && !inputs.denied_ids.contains(&d.id));
         // `continuation_deployments`: a mid-stream continuation never lands on a deployment the host
         // named as unable to take its prefill.
         if let Some(excluded) = request

@@ -165,12 +165,6 @@ from ..common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
-ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
-    "Sending adaptive `thinking` as a fixed thinking budget for model=%s: an application inference profile ARN "
-    "does not name its model, so LiteLLM cannot tell whether it supports adaptive thinking. Set `base_model` on "
-    "the deployment (for example `us.anthropic.claude-opus-4-8`) to send adaptive thinking as requested."
-)
-
 # Computer use tool prefixes supported by Bedrock
 BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "computer_use_preview",
@@ -835,8 +829,19 @@ class AmazonConverseConfig(BaseConfig):
             }
         }
 
+    @staticmethod
+    def _needs_fixed_thinking_budget(model: str) -> bool:
+        return not is_bedrock_application_inference_profile_arn(
+            model
+        ) and not AnthropicConfig.is_adaptive_thinking_model(model, "bedrock")
+
+    @staticmethod
+    def _requested_token_limit(request: Mapping[str, object]) -> int | None:
+        limit: Final = request.get("max_completion_tokens") or request.get("max_tokens")
+        return limit if isinstance(limit, int) else None
+
     def _handle_reasoning_effort_parameter(
-        self, model: str, reasoning_effort: str, optional_params: dict[str, object]
+        self, model: str, reasoning_effort: str, optional_params: dict[str, object], max_tokens: int | None = None
     ) -> None:
         """
         Handle the reasoning_effort parameter based on the model type.
@@ -857,11 +862,16 @@ class AmazonConverseConfig(BaseConfig):
             reasoning_config: Final = self._transform_reasoning_effort_to_reasoning_config(reasoning_effort)
             optional_params.update(reasoning_config)
         else:
-            mapped_thinking: Final = AnthropicConfig.map_reasoning_effort(
+            requested_thinking: Final = AnthropicConfig.map_reasoning_effort(
                 reasoning_effort=reasoning_effort,
                 model=model,
                 custom_llm_provider="bedrock",
                 llm_provider="bedrock_converse",
+            )
+            mapped_thinking: Final = (
+                AnthropicConfig.cap_thinking_budget_to_max_tokens(requested_thinking, max_tokens)
+                if requested_thinking is not None
+                else None
             )
             if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
                 optional_params.pop("thinking", None)
@@ -1483,7 +1493,7 @@ class AmazonConverseConfig(BaseConfig):
                 if (
                     isinstance(value, dict)
                     and value.get("type") == "adaptive"
-                    and not AnthropicConfig.is_adaptive_thinking_model(model, "bedrock")
+                    and self._needs_fixed_thinking_budget(model)
                 ):
                     max_tokens = request_params.get("max_completion_tokens") or request_params.get("max_tokens")
                     legacy_thinking = AnthropicConfig.map_reasoning_effort(
@@ -1498,8 +1508,6 @@ class AmazonConverseConfig(BaseConfig):
                     )
                     if capped is not None:
                         optional_params["thinking"] = capped
-                        if is_bedrock_application_inference_profile_arn(model):
-                            litellm.verbose_logger.warning(ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING, model)
                     else:
                         litellm.verbose_logger.warning(DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING, model)
                 else:
@@ -1526,7 +1534,10 @@ class AmazonConverseConfig(BaseConfig):
                 verbose_logger.warning(DROP_DISABLED_REASONING_EFFORT_WARNING, "reasoning_effort", value, model)
             elif param == "reasoning_effort" and isinstance(value, str):
                 self._handle_reasoning_effort_parameter(
-                    model=model, reasoning_effort=value, optional_params=optional_params
+                    model=model,
+                    reasoning_effort=value,
+                    optional_params=optional_params,
+                    max_tokens=self._requested_token_limit(REQUEST_PARAMS.validate_python(request_params)),
                 )
             elif param == "output_config" and isinstance(value, dict):
                 mapped_output_config = dict(value)
@@ -2208,6 +2219,20 @@ class AmazonConverseConfig(BaseConfig):
         if isinstance(tool_choice, dict):
             tool_choice.pop("type", None)
 
+    @staticmethod
+    def _high_effort_thinking(
+        model: str, output: Mapping[str, object], params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if output.get("effort") not in ("max", "xhigh"):
+            return {}
+        adaptive: Final = is_bedrock_application_inference_profile_arn(
+            model
+        ) or AnthropicConfig.is_adaptive_thinking_model(model, "bedrock")
+        thinking: Final = as_str_mapping(params.get("thinking")) or {}
+        if adaptive and thinking.get("type") not in ("adaptive", "enabled"):
+            return {"thinking": {"type": "adaptive"}}
+        return {}
+
     def _prepare_request_params(
         self,
         optional_params: dict[str, object],
@@ -2298,6 +2323,13 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         if anthropic_output_config is not None and isinstance(anthropic_output_config, dict):
+            serializable_request_params.update(
+                self._high_effort_thinking(
+                    model,
+                    as_str_mapping(_JSON_VALUE.validate_python(anthropic_output_config)) or {},
+                    serializable_request_params,
+                )
+            )
             # Application inference profile ARNs hide the underlying model, so the
             # effort ceiling and capability gates below cannot run; forward
             # verbatim (like ``thinking``) and let Bedrock enforce.
