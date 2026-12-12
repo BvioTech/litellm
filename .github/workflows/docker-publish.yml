@@ -52,6 +52,44 @@ jobs:
           assert router.registry().deployment("smoke") is not None
           router.reset()
           PY
+      - name: Start the proxy using the existing Bvio manifest command
+        run: |
+          cid=$(docker run -d --rm --network none --entrypoint /bin/sh \
+            -e LITELLM_LOCAL_MODEL_COST_MAP=True -e AWS_EC2_METADATA_DISABLED=true \
+            -e LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)" \
+            litellm:verify -ec '
+              test "$(id -u)" != 0
+              printf "%s\n" "model_list:" "  - model_name: smoke" "    litellm_params:" "      model: bedrock/amazon.nova-lite-v1:0" > /app/config.yaml
+              exec docker/prod_entrypoint.sh --config /app/config.yaml
+            ')
+          trap 'docker stop -t 10 "$cid" >/dev/null || true' EXIT
+          docker logs -f "$cid" &
+          docker exec -i "$cid" python - <<'PY'
+          import json
+          import os
+          import time
+          from urllib.request import Request, urlopen
+
+          def get(path):
+              request = Request("http://127.0.0.1:4000" + path)
+              if path == "/v1/models":
+                  request.add_header("Authorization", "Bearer " + os.environ["LITELLM_MASTER_KEY"])
+              with urlopen(request, timeout=3) as response:
+                  return response.read()
+
+          deadline = time.monotonic() + 120
+          while True:
+              try:
+                  get("/health/liveness")
+                  get("/health/readiness")
+                  break
+              except OSError:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(1)
+          assert "smoke" in {model["id"] for model in json.loads(get("/v1/models"))["data"]}
+          print("Legacy proxy command passed liveness, readiness and model discovery")
+          PY
 
   build:
     if: ${{ !inputs.verify_only && (github.ref == 'refs/heads/litellm-Bvio' || (github.ref == 'refs/heads/litellm-Bvio-CN' && github.event_name == 'workflow_dispatch')) }}

@@ -231,9 +231,12 @@ RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
+# Existing Bvio manifests override ENTRYPOINT and exec this path from /app.
+RUN mkdir -p /app/docker && ln -s ../docker-entrypoint.sh /app/docker/prod_entrypoint.sh
+
 USER 65532:65532
 
-RUN nginx -t
+RUN nginx -t && test -x docker/prod_entrypoint.sh
 
 EXPOSE 4000/tcp 4001/tcp 3000/tcp
 

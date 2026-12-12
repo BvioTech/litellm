@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.router_utils.cooldown_handlers import mark_deployment_selection_failure
-from tests.unit.test_router.core.endpoints_helpers import EndpointHost
+from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
 from tests.unit.test_router.core.retries_health_helpers import (
     MESSAGES,
     ErrorBuilder,
@@ -352,8 +352,10 @@ async def test_a_failed_hop_past_the_first_logged_failure_takes_the_fallback_pat
 
 @pytest.mark.parametrize(("logged", "counted"), [(True, 0), (False, 1)], ids=["generic", "chat"])
 async def test_a_failed_hops_404_is_the_callers_only_on_a_generic_call(
-    make_core: MakeCore, host: SharedLoggingHost, logged: bool, counted: int
+    make_core: MakeCore, host: SharedLoggingHost, logged: bool, counted: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The generic route binds google_genai.agenerate_content directly.
+    patch_direct_endpoints(monkeypatch, host)
     core: Final = make_core(
         model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=0
     )
@@ -367,6 +369,7 @@ async def test_a_failed_hops_404_is_the_callers_only_on_a_generic_call(
     else:
         _ = await attempt(core, "a", litellm_logging_obj=logging_obj)
 
+    assert [call.model for call in host.calls] == ["openai/a", "openai/b"]
     assert core.health().failures_this_minute("b") == counted
 
 

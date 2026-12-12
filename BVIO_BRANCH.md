@@ -12,6 +12,8 @@
 
 在 [Docker Build and Publish](.github/workflows/docker-publish.yml) 选择 `litellm-Bvio-CN`，勾选 `verify_only`。这个模式在 runner 上导出 amd64 镜像，核对提交 SHA，断网启动路由并读取测试部署。它只需要仓库读取权限，会跳过 AWS 登录、镜像推送和飞书通知。取消勾选将执行原有发布流程。
 
+旧版部署清单在 `/app` 下执行 `docker/prod_entrypoint.sh --config /app/config.yaml`。镜像将这个路径链接到新版 `/app/docker-entrypoint.sh`。验证作业会按旧命令以非 root 用户启动代理，检查 `/health/liveness`、`/health/readiness` 和 `/v1/models`。在所有环境都切换到新入口前保留该链接。
+
 发布前核对每条 Bedrock 应用推理配置的 `model_info.base_model`，在测试账号验证 Chat Completions 和 Messages 的普通、流式与工具调用。使用独立测试部署确认账号拒绝后健康副本能接管请求、其他进程能收到停用通知，并在解除停用后复测。记录新旧镜像的不可变 digest，先对少量流量观察错误率和首字延迟。出现异常时切回之前的 digest。已写入数据库的停用状态会独立保留，恢复流量前应核对该部署的账号权限。
 
 ## 历史基线与维护记录（v1.100.0）
