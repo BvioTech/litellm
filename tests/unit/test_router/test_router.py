@@ -15552,11 +15552,13 @@ def test_router_get_model_info_wildcard_routes():
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
-@pytest.mark.flaky(retries=3, delay=1)
-async def test_router_get_model_group_usage_wildcard_routes():
-    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-    litellm.model_cost = litellm.get_model_cost_map(url="")
-    router = Router(
+async def test_router_get_model_group_usage_wildcard_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.test_router.core.retries_health_helpers import usage_since
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    group: Final = "gemini/gemini-2.5-flash"
+    router: Final = Router(
         model_list=[
             {
                 "model_name": "gemini/*",
@@ -15566,19 +15568,20 @@ async def test_router_get_model_group_usage_wildcard_routes():
         ]
     )
 
-    resp = await router.acompletion(
-        model="gemini/gemini-2.5-flash",
+    started: Final = datetime.now(timezone.utc)
+    response: Final = await router.acompletion(
+        model=group,
         messages=[{"role": "user", "content": "Hello, how are you?"}],
         mock_response="Hello, I'm good.",
     )
-    print(resp)
+    async with asyncio.timeout(5):
+        while None in (usage := await usage_since(router, monkeypatch, group, started)):
+            await asyncio.sleep(0.01)
+    assert usage == (response.usage.total_tokens, 1)
 
-    await asyncio.sleep(2)
-
-    tpm, rpm = await router.get_model_group_usage(model_group="gemini/gemini-2.5-flash")
-
-    assert tpm is not None, "tpm is None"
-    assert rpm is not None, "rpm is None"
+    next_minute: Final = datetime.now(timezone.utc) + timedelta(minutes=1)
+    monkeypatch.setattr("litellm.router_rust.surface.model_info.get_utc_datetime", lambda: next_minute)
+    assert await router.get_model_group_usage(model_group=group) == (None, None)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
