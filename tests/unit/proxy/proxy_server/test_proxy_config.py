@@ -2652,6 +2652,8 @@ async def test_ProxyConfig_reload_search_tools_from_db_serializes_overlapping_re
             await fresh_write_committed.wait()
         return snapshot
 
+    # Contention binds an asyncio.Lock to the current test's event loop.
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr(proxy_server, "llm_router", fake_router)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
     monkeypatch.setattr(

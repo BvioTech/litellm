@@ -21522,12 +21522,14 @@ def test_pre_call_checks_drops_the_param_when_the_capable_deployment_is_outside_
     assert [d["model_info"]["id"] for d in filtered] == ["eu-without-json-mode"]
 
 
+@pytest.mark.respx(assert_all_called=False)
 def test_pre_call_checks_filters_an_authenticating_provider_deployment_that_lacks_the_param(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-    (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": 4102444800}))
+    (tmp_path / "access-token").write_text("test-access")
+    respx_mock.get("https://api.github.com/copilot_internal/user").respond(200, json={})
     model_list: Final = [
         {
             "model_name": "mixed-json-mode",
