@@ -81,6 +81,26 @@ def test_group_info_merges_providers_limits_and_description_across_deployments(m
     assert info.input_cost_per_token == builtin["input_cost_per_token"]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_group_limits_keep_each_valid_field_in_either_deployment_order(make_core: MakeCore, reverse: bool) -> None:
+    a = deployment("mixed", "first", model_info={"max_input_tokens": "1e4", "max_output_tokens": "NaN"})
+    b = deployment("mixed", "second", model_info={"max_input_tokens": ["bad"], "max_output_tokens": "1.5"})
+    core = make_core(model_list=[b, a] if reverse else [a, b])
+
+    info = core.registry().group("mixed")
+
+    assert info is not None
+    assert (info.max_input_tokens, info.max_output_tokens) == (10000, 1.5)
+
+
+def test_group_limits_ignore_booleans_and_non_finite_numbers(make_core: MakeCore) -> None:
+    row = deployment("bad", "a", model_info={"max_input_tokens": True, "max_output_tokens": "1e999"})
+    info = make_core(model_list=[row]).registry().group("bad")
+
+    assert info is not None
+    assert (info.max_input_tokens, info.max_output_tokens) == (None, None)
+
+
 def test_group_info_sums_tpm_and_rpm_with_top_level_values_before_model_info(make_core: MakeCore) -> None:
     info = _usage_core(make_core).registry().group("gpt")
 

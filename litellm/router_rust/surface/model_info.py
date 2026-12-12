@@ -158,6 +158,26 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
+def _group_token_limit(value: object) -> float | None:
+    """ModelGroupInfo accepts finite floats, including numeric strings, but never boolean limits."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        limit: Final = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return limit if math.isfinite(limit) else None
+
+
+def _group_limits(info: object) -> object:
+    """Validate each field before both the group's first row and the Rust merge of later rows."""
+    row: Final = as_str_mapping(info)
+    if row is None:
+        return info
+    fields: Final = ("max_input_tokens", "max_output_tokens")
+    return {**row, **{field: _group_token_limit(row[field]) for field in fields if field in row}}
+
+
 def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> int | None:
     limits: Final = tuple(
         limit
@@ -473,7 +493,7 @@ class HostModelInfo:
         deployment_is_mapped: Final = deployment_is_catalog_mapped(model_info, model_info_dict)  # pyright: ignore[reportArgumentType]  # the merged model info, or None
         litellm_model, llm_provider = self._model_group_llm_provider(litellm_params)
         answer: Final[dict[str, object]] = {  # mutable-ok: built here
-            "model_info": wire.to_wire(model_info),
+            "model_info": wire.to_wire(_group_limits(model_info)),
             "mapped": deployment_is_mapped,
             "litellm_model": litellm_model,
             "llm_provider": llm_provider,

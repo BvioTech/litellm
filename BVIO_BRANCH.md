@@ -14,7 +14,14 @@
 
 旧版部署清单在 `/app` 下执行 `docker/prod_entrypoint.sh --config /app/config.yaml`。镜像将这个路径链接到新版 `/app/docker-entrypoint.sh`。验证作业会按旧命令以非 root 用户启动代理，检查 `/health/liveness`、`/health/readiness` 和 `/v1/models`。在所有环境都切换到新入口前保留该链接。
 
-发布前核对每条 Bedrock 应用推理配置的 `model_info.base_model`，在测试账号验证 Chat Completions 和 Messages 的普通、流式与工具调用。使用独立测试部署确认账号拒绝后健康副本能接管请求、其他进程能收到停用通知，并在解除停用后复测。记录新旧镜像的不可变 digest，先对少量流量观察错误率和首字延迟。出现异常时切回之前的 digest。已写入数据库的停用状态会独立保留，恢复流量前应核对该部署的账号权限。
+发布前核对每条 Bedrock 应用推理配置的 `model_info.base_model`，在测试账号验证 Chat Completions 和 Messages 的普通、流式与工具调用。使用独立测试部署确认账号拒绝后健康副本能接管请求、其他进程能收到停用通知，并在解除停用后复测。记录新旧镜像的不可变 digest，先对少量流量观察错误率和首字延迟。
+
+### 数据库升级与回滚
+
+1. 升级前核对 `_prisma_migrations`，记录正在运行的影子评估任务并暂停相关写入。确认可恢复的数据库备份和时间点，在独立库演练迁移及恢复。从 `5ca77777` 的完整 161 项迁移起步，国内版会新增 108 项。实际数量以目标库记录为准。
+2. 迁移后验证旧虚拟密钥、模型访问范围、停用状态、账单和影子评估记录。检查 `/model_group/info` 和聊天请求。无效的输入或输出 token 上限在模型组聚合时各自按缺失处理，原始配置不会被改写。
+3. [影子评估迁移](litellm/proxy-extras/litellm_proxy_extras/migrations/20260831000000_shadow_eval_typed_targets/migration.sql) 把 `LiteLLM_ShadowEvalJob.api_key_id` 改为 `target_id`。旧客户端读取已迁移的表会失败。避免让新旧版本同时处理这类任务，回滚前先确认数据库兼容性。
+4. 回滚时先停止有关写入、保留故障现场及升级后的数据。需要恢复旧表结构时，将升级前备份恢复到独立库，核对并补齐期间的账单、密钥变更和停用记录。确认旧镜像能在恢复库读取关键数据后，再按旧 digest 回切。恢复流量前复核被停用账号的权限。
 
 ## 历史基线与维护记录（v1.100.0）
 
