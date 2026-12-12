@@ -2451,11 +2451,11 @@ class RustCore(
                 return
             self._selectors.rebuild_default(resolved.routing_strategy_args)
 
-    def block_bedrock_account_denial(self, deployment_id: str, error: object, group: object) -> None:
+    def block_bedrock_account_denial(self, attempted: Mapping[str, object], error: object, group: object) -> None:
         from litellm.router_utils.denied_account_block import block_denied_bedrock_deployment
 
         if isinstance(error, BaseException):
-            block_denied_bedrock_deployment(self, deployment_id, error, group if isinstance(group, str) else None)
+            block_denied_bedrock_deployment(self, attempted, error, group if isinstance(group, str) else None)
 
     def upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         from litellm.router_deprecated import (
@@ -5361,6 +5361,7 @@ class _Driver:
             level=number("fallback_level"),
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
+            selected_deployment=as_str_mapping(step.get("deployment")),
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
@@ -5421,8 +5422,8 @@ class _Driver:
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
         shared_deployment: Final = not (request_scoped or exits["outside_deployment"] or exits["caller_scoped"])
-        if shared_deployment and isinstance(attempted_on, str):
-            self._core.block_bedrock_account_denial(attempted_on, error, step.get("model"))
+        if shared_deployment and isinstance(attempted_on, str) and model_info.get("id") == attempted_on:
+            self._core.block_bedrock_account_denial(deployment, error, step.get("model"))
         return {
             **attempt_failure(error),
             "detail": detail,

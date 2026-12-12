@@ -7797,43 +7797,42 @@ class ProxyConfig:
             if litellm.secret_manager_client is not previous_client:
                 capture_secret_manager(litellm.secret_manager_client, key_management_system)
 
-    def get_model_info_with_id(self, model, db_model: bool = False) -> RouterModelInfo:
-        """
-        Common logic across add + delete router models
-        Parameters:
-        - deployment
-        - db_model -> flag for differentiating model stored in db vs. config -> used on UI
+    def get_model_info_with_id(self, model: _ProxyModelRow, db_model: bool = False) -> RouterModelInfo:
+        """Build routing metadata without mutating the DB row reused by config reconciliation."""
+        from litellm.router_utils.denied_account_block import bedrock_revision_info
 
-        Return model info w/ id
-        """
-        _id: Final[str | None] = getattr(model, "model_id", None)
-        if _id is not None:
-            model.model_info["id"] = _id
-            model.model_info["db_model"] = True
-            model.model_info["blocked"] = bool(getattr(model, "blocked", False))
-
-        if premium_user is True:
-            # seeing "created_at", "updated_at", "created_by", "updated_by" is a LiteLLM Enterprise Feature
-            model.model_info["created_at"] = getattr(model, "created_at", None)
-            model.model_info["updated_at"] = getattr(model, "updated_at", None)
-            model.model_info["created_by"] = getattr(model, "created_by", None)
-            model.model_info["updated_by"] = getattr(model, "updated_by", None)
-
-        if model.model_info is not None and isinstance(model.model_info, dict):
-            if "id" not in model.model_info:
-                model.model_info["id"] = model.model_id
-            if "db_model" in model.model_info and model.model_info["db_model"] is False:
-                model.model_info["db_model"] = db_model
-            echoed_pricing: Final = echoed_cost_map_pricing_fields(model.model_info)
-            if echoed_pricing:
-                _log_ignored_cost_map_copy(str(model.model_info["id"]), echoed_pricing)
-            _model_info = RouterModelInfo(
-                **MappingProxyType({k: v for k, v in model.model_info.items() if k not in echoed_pricing})
-            )
-
-        else:
-            _model_info = RouterModelInfo(id=model.model_id, db_model=db_model)
-        return _model_info
+        model_id: Final[str | None] = getattr(model, "model_id", None)
+        stored: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(model.model_info)) or {}
+        if model_id is None and "id" not in stored:
+            raise AttributeError("Model row has neither model_id nor model_info.id")
+        params: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(getattr(model, "litellm_params", None)))
+        updated_at: Final = _UNTYPED_VALUE.validate_python(getattr(model, "updated_at", None))
+        identity: Final = (
+            {"id": model_id, "db_model": True, "blocked": bool(getattr(model, "blocked", False))}
+            if model_id is not None
+            else {"id": stored.get("id"), "db_model": stored.get("db_model") or db_model}
+        )
+        audit: Final = (
+            {
+                "created_at": getattr(model, "created_at", None),
+                "updated_at": updated_at,
+                "created_by": getattr(model, "created_by", None),
+                "updated_by": getattr(model, "updated_by", None),
+            }
+            if premium_user is True
+            else {}
+        )
+        echoed_pricing: Final = echoed_cost_map_pricing_fields(stored)
+        if echoed_pricing:
+            _log_ignored_cost_map_copy(str(identity["id"]), echoed_pricing)
+        return RouterModelInfo.model_validate(
+            {
+                **{k: v for k, v in stored.items() if k not in echoed_pricing and k != "_db_revision"},
+                **identity,
+                **audit,
+                **bedrock_revision_info(model_id, updated_at, params),
+            }
+        )
 
     async def _delete_deployment(self, db_models: list) -> frozenset[str] | None:
         """

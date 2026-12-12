@@ -5,18 +5,58 @@ on:
     branches:
       - litellm-Bvio
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Build and smoke-test locally on the runner without AWS, publishing or notifications
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: docker-publish-${{ github.ref }}
+  group: docker-publish-${{ github.ref }}${{ inputs.verify_only && '-verify' || '' }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    if: github.ref == 'refs/heads/litellm-Bvio' || (github.ref == 'refs/heads/litellm-Bvio-CN' && github.event_name == 'workflow_dispatch')
+  verify:
+    if: inputs.verify_only && (github.ref == 'refs/heads/litellm-Bvio' || github.ref == 'refs/heads/litellm-Bvio-CN')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        with:
+          driver: docker-container
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./litellm/deploy/docker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: litellm:verify
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=verify-${{ github.ref_name }}-amd64
+          cache-to: type=gha,scope=verify-${{ github.ref_name }}-amd64,mode=max,timeout=10m,ignore-error=true
+      - name: Check image revision and initialize the router offline
+        run: |
+          test "$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' litellm:verify)" = "$GITHUB_SHA"
+          docker run --rm -i --network none -e LITELLM_LOCAL_MODEL_COST_MAP=True --entrypoint python litellm:verify - <<'PY'
+          from litellm import Router
+
+          router = Router(model_list=[{"model_name": "smoke", "litellm_params": {"model": "bedrock/amazon.nova-lite-v1:0"}, "model_info": {"id": "smoke"}}])
+          assert router.registry().deployment("smoke") is not None
+          router.reset()
+          PY
+
+  build:
+    if: ${{ !inputs.verify_only && (github.ref == 'refs/heads/litellm-Bvio' || (github.ref == 'refs/heads/litellm-Bvio-CN' && github.event_name == 'workflow_dispatch')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
       id-token: write
@@ -75,7 +115,7 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=${{ env.BRANCH_TAG }}-amd64
-          cache-to: type=gha,scope=${{ env.BRANCH_TAG }}-amd64,mode=max
+          cache-to: type=gha,scope=${{ env.BRANCH_TAG }}-amd64,mode=max,timeout=10m,ignore-error=true
 
       - name: Verify published image
         env:
@@ -87,7 +127,7 @@ jobs:
 
   notify:
     needs: build
-    if: ${{ always() && !cancelled() && needs.build.result != 'skipped' }}
+    if: ${{ always() && !inputs.verify_only && !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

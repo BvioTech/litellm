@@ -3,15 +3,15 @@ import struct
 import zlib
 from collections.abc import Mapping
 from typing import Final
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from aiohttp import web
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments as _async_get_cooldown_deployments
-
 
 BEDROCK_ACCOUNT_DENIED_MESSAGE: Final = "Access to Anthropic models is not allowed for this account."
 BEDROCK_UNSUPPORTED_THINKING_MESSAGE: Final = "thinking.type.enabled is not supported for this model"
@@ -88,7 +88,6 @@ async def test_bedrock_account_denial_retries_healthy_deployment(
     received: Final = Mock()
     alerts: Final[list[str]] = []
     monkeypatch.setattr("litellm.router_utils.denied_account_block.schedule_feishu_text_alert", alerts.append)
-    monkeypatch.setattr("litellm.router_utils.denied_account_block._schedule_blocked_persistence", lambda ids: None)
 
     async def respond(request: web.Request) -> web.Response:
         received(request.path)
@@ -137,9 +136,7 @@ async def test_bedrock_account_denial_retries_healthy_deployment(
                 },
                 "model_info": {"id": deployment, "base_model": "us.anthropic.claude-opus-5"},
             }
-            for order, (account, deployment) in enumerate(
-                zip(accounts, ("denied-0", "denied-1", third_deployment))
-            )
+            for order, (account, deployment) in enumerate(zip(accounts, ("denied-0", "denied-1", third_deployment)))
         ],
         num_retries=num_retries,
         allowed_fails=100,
@@ -185,9 +182,7 @@ async def test_bedrock_account_denial_retries_healthy_deployment(
         # Blocking leaves the candidate list intact, unlike removing the deployment: the
         # retry guard counts all_deployments, so shrinking it would strand a 2-deployment
         # model group on its first denial.
-        assert sorted(d["model_info"]["id"] for d in model_list) == sorted(
-            ("denied-0", "denied-1", third_deployment)
-        )
+        assert sorted(d["model_info"]["id"] for d in model_list) == sorted(("denied-0", "denied-1", third_deployment))
         assert sorted(d["model_info"]["id"] for d in model_list if d["model_info"].get("blocked") is True) == sorted(
             expected_blocked
         )
@@ -202,8 +197,16 @@ async def test_bedrock_account_denial_retries_healthy_deployment(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entrypoint", ["chat_completions", "anthropic_messages"])
+@pytest.mark.parametrize("replacement", [None, "profile", "credentials"])
+@pytest.mark.parametrize("status", [400, 403])
+@pytest.mark.parametrize("stream", [True, False])
 async def test_bedrock_account_denial_falls_over_with_only_two_deployments(
-    entrypoint: str, unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
+    entrypoint: str,
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str | None,
+    status: int,
+    stream: bool,
 ) -> None:
     """A denied deployment plus one healthy peer still serves the request.
 
@@ -212,14 +215,26 @@ async def test_bedrock_account_denial_falls_over_with_only_two_deployments(
     count to 1 and tripped the "no other deployment to try" guard, so the smallest
     interesting model group raised the denial to the caller instead of failing over.
     """
-    monkeypatch.setattr("litellm.router_utils.denied_account_block.schedule_feishu_text_alert", lambda text: None)
-    monkeypatch.setattr("litellm.router_utils.denied_account_block._schedule_blocked_persistence", lambda ids: None)
+    alerts: Final = Mock()
+    monkeypatch.setattr("litellm.router_utils.denied_account_block.schedule_feishu_text_alert", alerts)
     received: Final = Mock()
 
     async def respond(request: web.Request) -> web.Response:
         received(request.path)
         if "denied" in request.path:
-            return web.json_response({"message": BEDROCK_ACCOUNT_DENIED_MESSAGE}, status=400)
+            if replacement is not None:
+                original: Final = router.registry().deployment("denied-0")
+                assert original is not None
+                change: Final = (
+                    {"model": f"{prefix.format(account='000000000003')}replacement"}
+                    if replacement == "profile"
+                    else {"aws_access_key_id": "new-offline-key", "aws_secret_access_key": "new-offline-secret"}
+                )
+                params: Final = original.litellm_params.model_copy(update=change)
+                router.apply(ChangeSet(upsert=(original.model_copy(update={"litellm_params": params}),)))
+            return web.json_response({"message": BEDROCK_ACCOUNT_DENIED_MESSAGE}, status=status)
+        if request.path.endswith("converse-stream"):
+            return web.Response(body=_bedrock_success_stream(), content_type="application/vnd.amazon.eventstream")
         return web.json_response(
             {
                 "output": {"message": {"role": "assistant", "content": [{"text": HEALTHY_RESPONSE}]}},
@@ -248,9 +263,7 @@ async def test_bedrock_account_denial_falls_over_with_only_two_deployments(
                 },
                 "model_info": {"id": deployment, "base_model": "us.anthropic.claude-opus-5"},
             }
-            for order, (account, deployment) in enumerate(
-                (("000000000001", "denied-0"), ("000000000002", "healthy"))
-            )
+            for order, (account, deployment) in enumerate((("000000000001", "denied-0"), ("000000000002", "healthy")))
         ],
         num_retries=2,
         allowed_fails=100,
@@ -262,8 +275,15 @@ async def test_bedrock_account_denial_falls_over_with_only_two_deployments(
             messages=[{"role": "user", "content": "test"}],
             max_tokens=64,
             disable_fallbacks=True,
+            stream=stream,
         )
-        if entrypoint == "chat_completions":
+        if stream:
+            chunks: Final = [chunk async for chunk in response]
+            if entrypoint == "chat_completions":
+                assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == HEALTHY_RESPONSE
+            else:
+                assert b"".join(chunks).count(HEALTHY_RESPONSE.encode()) == 1
+        elif entrypoint == "chat_completions":
             assert response.choices[0].message.content == HEALTHY_RESPONSE
         else:
             assert response["content"][0]["text"] == HEALTHY_RESPONSE
@@ -272,7 +292,8 @@ async def test_bedrock_account_denial_falls_over_with_only_two_deployments(
             d["model_info"]["id"]: d["model_info"].get("blocked") is True
             for d in router.get_model_list(model_name="claude-opus-5") or []
         }
-        assert blocked == {"denied-0": True, "healthy": False}
+        assert blocked == {"denied-0": replacement is None, "healthy": False}
+        assert alerts.call_count == int(replacement is None)
     finally:
         router.reset()
         await runner.cleanup()

@@ -129,6 +129,7 @@ class StreamAttempt:
     level: int
     deployment_id: str | None
     attempted_retries: int
+    selected_deployment: Mapping[str, object] | None = dataclasses.field(default=None, repr=False, kw_only=True)
     committed_budget: int | None = None
     # The group a pre-routing hook selected for ``group``, which a fallback lookup keys on first.
     routed: str | None = None
@@ -267,7 +268,7 @@ class StreamAttempt:
         if self._claim() and "async_failure" not in self.failure_logged_before:
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
-                    self._failure_logged(error), self._callbacks(sync=False), sent=self.request
+                    self._failure_logged(error), self._callbacks(sync=False), sent=self.request, attempt=self
                 )
             )
 
@@ -282,7 +283,9 @@ class StreamAttempt:
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
         _record_in_background(
-            self.core.report_stream_failure(self._failure_logged(error), self._callbacks(sync=False), sent=self.request)
+            self.core.report_stream_failure(
+                self._failure_logged(error), self._callbacks(sync=False), sent=self.request, attempt=self
+            )
         )
 
     def report_success_sync(self) -> None:
@@ -295,7 +298,9 @@ class StreamAttempt:
         if self._claim() and "sync_failure" not in self.failure_logged_before:
             logged: Final = self._failure_logged(error)
             _record_now(
-                lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)
+                lambda: self.core.report_stream_failure_sync(
+                    logged, self._callbacks(sync=True), sent=self.request, attempt=self
+                )
             )
 
 

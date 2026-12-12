@@ -8,6 +8,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
     NativeOutputFallback,
     bedrock_strict_tools_fallback,
+    is_bedrock_adaptive_rejection,
     is_bedrock_native_output_rejection,
     is_bedrock_stream_permission_denial,
     warn_bedrock_native_output_rejected,
@@ -92,8 +93,12 @@ def _fallback_for(
     fallback: NativeOutputFallbackFactory | None,
     buffered_stream_fallback: NativeOutputFallbackFactory | None,
     strict_tools_fallback: NativeOutputFallbackFactory | None,
+    profile_thinking_fallback: NativeOutputFallbackFactory | None,
     model: str,
 ) -> _SelectedFallback | None:
+    if profile_thinking_fallback is not None and is_bedrock_adaptive_rejection(error.status_code, error.message):
+        budget: Final = profile_thinking_fallback()
+        return None if budget is None else _SelectedFallback(budget, native_output_retry=False)
     native_output_retry: Final = _native_output_retry(error, fallback, buffered_stream_fallback, model)
     if native_output_retry is not None:
         return native_output_retry
@@ -214,14 +219,16 @@ def call_with_native_output_fallback(
     model: str,
     strict_tools_fallback: NativeOutputFallbackFactory | None = None,
     buffered_stream_fallback: NativeOutputFallbackFactory | None = None,
+    profile_thinking_fallback: NativeOutputFallbackFactory | None = None,
 ) -> NativeOutputAttemptResult:
-    if fallback is None and strict_tools_fallback is None and buffered_stream_fallback is None:
+    if not any((fallback, strict_tools_fallback, buffered_stream_fallback, profile_thinking_fallback)):
         return attempt(None)
     retry_for: Final = partial(
         _fallback_for,
         fallback=fallback,
         buffered_stream_fallback=buffered_stream_fallback,
         strict_tools_fallback=strict_tools_fallback,
+        profile_thinking_fallback=profile_thinking_fallback,
         model=model,
     )
     next_retry_for: Final = partial(

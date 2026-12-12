@@ -8,6 +8,12 @@
 
 国内分支使用 `litellm/deploy/docker/Dockerfile`。推送代码后如需发布独立镜像，可在此分支手动运行 Docker Build and Publish，标签为 `litellm-bvio-cn` 和 `sha-<提交 SHA>`。ECR 的 OIDC 信任策略需允许国内分支。旧分支的自动构建继续使用 `litellm-bvio` 标签。
 
+### 国内版上线前验证
+
+在 [Docker Build and Publish](.github/workflows/docker-publish.yml) 选择 `litellm-Bvio-CN`，勾选 `verify_only`。这个模式在 runner 上导出 amd64 镜像，核对提交 SHA，断网启动路由并读取测试部署。它只需要仓库读取权限，会跳过 AWS 登录、镜像推送和飞书通知。取消勾选将执行原有发布流程。
+
+发布前核对每条 Bedrock 应用推理配置的 `model_info.base_model`，在测试账号验证 Chat Completions 和 Messages 的普通、流式与工具调用。使用独立测试部署确认账号拒绝后健康副本能接管请求、其他进程能收到停用通知，并在解除停用后复测。记录新旧镜像的不可变 digest，先对少量流量观察错误率和首字延迟。出现异常时切回之前的 digest。已写入数据库的停用状态会独立保留，恢复流量前应核对该部署的账号权限。
+
 ## 历史基线与维护记录（v1.100.0）
 
 `litellm-Bvio` 基于官方稳定版 `v1.100.0`（`e4f25265704e2b2c6cf6e81be2e4c5cffff896f4`，2026-09-06 发布）
@@ -63,8 +69,10 @@ Router 对 Bedrock 的 `BadRequestError` / `PermissionDeniedError` 取上游错�
 该拒绝需要 AWS 侧改动才能恢复，短 TTL 的 cooldown 只会让它冷却几秒后又被选中，因此改为停用 deployment：
 
 1. 把 `model_info.blocked` 置为 true，这正是 `Router._filter_blocked_deployments()` 在所有选路入口已经过滤的字段，下一次选路即生效
-2. proxy 环境下同时把 `LiteLLM_ProxyModelTable.blocked` 写为 true。`ModelRepository.table` 已被 config-sync 包装，该写入自带跨副本广播；reconcile 从 DB 行读回 `blocked`，因此重启和其他 pod 都生效，不需要额外的内存黑名单。config.yaml 的部署在 DB 里没有行，只有本进程内存生效，reload 会恢复
+2. 对数据库部署，路由器先核对本次请求选中的后端参数和版本，再用 `model_id`、`updated_at` 与 `blocked=false` 条件更新。更换 ARN、轮换凭据或手动解封后，旧请求不能覆盖新版本。写入成功后 config-sync 通过 Redis 按部署 ID 通知其他副本。只在 config.yaml 中定义的部署仅在当前进程停用，重载配置后恢复。
 3. 通过 `FEISHU_WEBHOOK_URL` 发送告警，内容包含 deployment id、model（ARN 原文，用于定位 AWS 账号和 inference profile）、model group 和上游错误原文。只放已解析出的上游 message，不放 `str(exception)`：后者带请求上下文，可能含签名 URL 里的凭据。未配置该变量时只跳过告警，投递失败也不影响请求
+
+首次写入发生异常时，后台依次等待 0.5、2、8 和 30 秒后重试。若仍失败或缺少版本标识，日志和已配置的飞书群会收到单独告警。此时只能确认本地停用，应核对数据库里的当前版本和各副本选路，必要时在管理界面暂停对应部署。
 
 按 deployment 处理，不做账号级连带：同一 AWS 账号下的其他模型各自被请求到时各自命中、各自停用、各自告警。按 ARN 账号号分组只对 ARN 形态有效，省下的也只是每个模型一次失败请求
 
@@ -143,6 +151,8 @@ curl http://localhost:4000/v1/decisions \
 ### Bedrock application inference profile
 
 每条 application inference profile deployment 都应声明与真实模型匹配的 Bedrock `base_model`，并将 `model_info` 放在 `litellm_params` 的同一层
+
+遗漏 `base_model` 时，Converse 首次请求保留调用方的 adaptive 参数。如果上游以 HTTP 400 明确拒绝 adaptive，并且输出上限能容纳固定思考预算，网关会用同一部署重新签名并重试一次。预算低于 `max_tokens`，重试移除 `output_config.effort` 并保留其他输出配置。普通参数错误、权限拒绝和已经开始返回内容的流都不会触发这次重试。
 
 ```yaml
 model_list:

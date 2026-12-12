@@ -588,6 +588,60 @@ def json_object_or_none(value: object) -> Mapping[str, object] | None:
     return _JSON_OBJECT.validate_python(value) if isinstance(value, Mapping) else None
 
 
+_ADAPTIVE_REJECTION: Final = re.compile(
+    r"""^(?:The model returned the following errors?:\s*)?(?:["']?thinking\.type\.adaptive["']?\s+is not supported\b"""
+    r"""|thinking:\s*Input tag ['"]adaptive['"] found using ['"]type['"] does not match any of the expected tags:.*['"]enabled['"])""",
+    re.IGNORECASE,
+)
+
+
+def is_bedrock_adaptive_rejection(status_code: int, error_text: str) -> bool:
+    if status_code != 400:
+        return False
+    try:
+        payload: Final = _JSON_OBJECT.validate_json(error_text)
+    except ValidationError:
+        return _ADAPTIVE_REJECTION.match(error_text.strip()) is not None
+    message: Final = payload.get("message") or payload.get("Message")
+    return isinstance(message, str) and _ADAPTIVE_REJECTION.match(message.strip()) is not None
+
+
+def bedrock_profile_thinking_fallback(
+    model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> NativeOutputFallback | None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    if litellm_params.get("base_model") or deployment_model_info(litellm_params).get("base_model"):
+        return None
+    thinking: Final = json_object_or_none(optional_params.get("thinking"))
+    if thinking is None or thinking.get("type") != "adaptive":
+        return None
+    output: Final = json_object_or_none(optional_params.get("output_config")) or {}
+    effort: Final = output.get("effort", "medium")
+    if not isinstance(effort, str) or effort not in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        return None
+    legacy: Final = AnthropicConfig.map_reasoning_effort(effort, model, "bedrock")
+    if legacy is None or legacy.get("type") != "enabled":
+        return None
+    limit: Final = optional_params.get("maxTokens")
+    capped: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(legacy, limit if isinstance(limit, int) else None)
+    if capped is None:
+        return None
+    remaining: Final = {key: value for key, value in output.items() if key != "effort"}
+    verbose_logger.warning(
+        "Bedrock rejected adaptive thinking on an application profile. Retrying once with a fixed budget. "
+        "Set model_info.base_model to select the budget before sending the request."
+    )
+    return NativeOutputFallback(
+        optional_params={
+            **{key: value for key, value in optional_params.items() if key not in ("output_config", "thinking")},
+            "thinking": capped,
+            **({"output_config": remaining} if remaining else {}),
+        },
+        litellm_params=litellm_params,
+    )
+
+
 BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
 
 

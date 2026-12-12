@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 if TYPE_CHECKING:
     from litellm.router_rust.core import Resolved
+    from litellm.router_rust.invoke.streaming import StreamAttempt
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
@@ -153,7 +154,7 @@ class RustHealthCallbacks:
     ) -> Mapping[str, object]:
         raise NotImplementedError
 
-    def block_bedrock_account_denial(self, deployment_id: str, error: object, group: object) -> None:
+    def block_bedrock_account_denial(self, attempted: Mapping[str, object], error: object, group: object) -> None:
         raise NotImplementedError
 
     def _sync_allowed_fails(self) -> None:
@@ -460,24 +461,34 @@ class RustHealthCallbacks:
         )
 
     async def report_stream_failure(
-        self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
+        self,
+        kwargs: Mapping[str, object],
+        callbacks: Mapping[str, bool] | None = None,
+        *,
+        sent: Mapping[str, object],
+        attempt: "StreamAttempt | None" = None,
     ) -> None:
         """A stream's failure after its attempt returned it, as an async call's failure callbacks
         record it: counted, cooled down by the rules, and one more request this minute
         (``async_deployment_callback_on_failure``). No cooldown event: the stream logs its failure
         through ``dispatch_failure_handlers``, whose sync callbacks run in an executor thread, where
         ``set_cooldown_deployments`` has no loop to schedule one on."""
-        call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+        call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent, attempt=attempt)
         if call is not None:
             _ = await self._drive_cache_steps(call)
 
     def report_stream_failure_sync(
-        self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
+        self,
+        kwargs: Mapping[str, object],
+        callbacks: Mapping[str, bool] | None = None,
+        *,
+        sent: Mapping[str, object],
+        attempt: "StreamAttempt | None" = None,
     ) -> None:
         """``report_stream_failure`` for a sync stream: a sync call's failure callback counts no request.
         No cooldown event: the stream logs its failure in a ``threading.Thread`` of its own, which
         has no running loop whatever the consumer's thread has."""
-        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent)
+        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent, attempt=attempt)
         if call is not None:
             _ = self._drive_sync_steps(call)
 
@@ -488,6 +499,7 @@ class RustHealthCallbacks:
         callbacks: Mapping[str, bool] | None = None,
         *,
         sent: Mapping[str, object],
+        attempt: "StreamAttempt | None" = None,
     ) -> "RouterCall[_FailureReportSteps] | None":
         """The Rust call recording a logged failure, or None when it records nothing: one the Python
         router does not hold against the deployment is still a request of the minute
@@ -514,8 +526,9 @@ class RustHealthCallbacks:
         failure: Final = {**described, **exits, "status": failure_status(exception_status)}
         metadata: Final[object] = core_helpers.get_litellm_metadata_from_kwargs(dict(kwargs))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # an untyped helper's dict
         group: Final = (as_str_mapping(metadata) or {}).get("model_group")  # pyright: ignore[reportUnknownArgumentType]  # read as a mapping
-        if not exits["outside_deployment"] and not exits["caller_scoped"]:
-            self.block_bedrock_account_denial(str(deployment_id), exception, group)
+        selected: Final = attempt.selected_deployment if attempt and deployment_id == attempt.deployment_id else None
+        if selected is not None and not exits["outside_deployment"] and not exits["caller_scoped"]:
+            self.block_bedrock_account_denial(selected, exception, group)
         usage_model: Final = (as_str_mapping(metadata) or {}).get("deployment")  # pyright: ignore[reportUnknownArgumentType]  # see above
         return self._handle.report_failure(
             str(deployment_id),

@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import json
 import re
 import sys
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # untyped router rows, literal_eval, raw_decode, getattr
 
 import litellm
@@ -31,6 +33,7 @@ from litellm.router_utils.cooldown_handlers import is_advisor_orchestration_fail
 from litellm.router_utils.feishu_alerting import schedule_feishu_text_alert
 
 if TYPE_CHECKING:
+    from litellm.proxy.utils import PrismaClient
     from litellm.router_rust.core import RustCore
 
 # Matched as a prefix, not anywhere in the message: Bedrock appends remediation hints to
@@ -49,6 +52,25 @@ _ACCOUNT_ACCESS_DENIED: Final = re.compile(
 _BYTES_REPR: Final = re.compile(r"""^b(?P<quote>['"]).*?(?<!\\)(?P=quote)""", re.DOTALL)
 
 _MAX_ALERT_ERROR_CHARS: Final = 400
+_PENDING_WRITES: Final[set[asyncio.Task[bool]]] = set()  # mutable-ok: keep writes alive until task completion
+
+
+def deployment_revision(model_id: str, updated_at: datetime) -> str:
+    """A stable comparison token without adding the DB audit timestamp to public model metadata."""
+    stamp: Final = updated_at if updated_at.tzinfo is not None else updated_at.replace(tzinfo=timezone.utc)
+    return hashlib.sha256(f"{model_id}:{stamp.astimezone(timezone.utc).isoformat()}".encode()).hexdigest()
+
+
+def bedrock_revision_info(
+    model_id: str | None, updated_at: object, params: Mapping[str, object] | None
+) -> Mapping[str, str]:
+    if not model_id or not isinstance(updated_at, datetime) or not params:
+        return {}
+    model: Final = params.get("model")
+    explicit: Final = params.get("custom_llm_provider") in ("bedrock", "bedrock_converse")
+    if explicit or (isinstance(model, str) and model.startswith(("bedrock/", "bedrock_converse/", "arn:aws:bedrock:"))):
+        return {"_db_revision": deployment_revision(model_id, updated_at)}
+    return {}
 
 
 def _decoded_bytes_repr(body: str) -> str:
@@ -140,7 +162,7 @@ def _alert_text(deployment_id: str, model: str | None, model_group: str | None, 
 
 def block_denied_bedrock_deployment(
     router: RustCore,
-    deployment_id: str,
+    attempted: Mapping[str, object],
     exception: BaseException,
     model_group: str | None = None,
 ) -> bool:
@@ -152,13 +174,10 @@ def block_denied_bedrock_deployment(
     message: Final = _denied_upstream_message(exception)
     if message is None:
         return False
-    from litellm.router_api import ChangeSet
-
-    deployment: Final = router.registry().deployment(deployment_id)
-    if deployment is None or deployment.model_info.blocked is True:
+    deployment: Final = router._registry_state.block_if_unchanged(attempted)  # pyright: ignore[reportPrivateUsage]  # atomic registry change
+    if deployment is None or not deployment.model_info.id:
         return False
-    blocked: Final = deployment.model_info.model_copy(update={"blocked": True})
-    router.apply(ChangeSet(upsert=(deployment.model_copy(update={"model_info": blocked}),)))
+    deployment_id: Final = deployment.model_info.id
 
     verbose_router_logger.warning(
         "Bedrock account access denied - blocked deployment %s (model group %s)",
@@ -175,47 +194,81 @@ def block_denied_bedrock_deployment(
             error=message,
         )
     )
-    _schedule_blocked_persistence(deployment_id)
+    if deployment.model_info.db_model:
+        revision: Final = deployment.model_info.get("_db_revision")
+        if isinstance(revision, str):
+            _schedule_blocked_persistence(deployment_id, revision)
+        else:
+            _report_persistence_failure(deployment_id, "missing deployment revision")
     return True
 
 
-async def persist_blocked_deployment(deployment_id: str) -> bool:
-    """Best-effort ``blocked=true`` in the proxy DB. Returns whether the row was written.
+def _report_persistence_failure(deployment_id: str, reason: str) -> None:
+    text: Final = (
+        f"LiteLLM: could not confirm the DB block for Bedrock deployment {deployment_id} ({reason}). "
+        "Check the current deployment and peer pods. A reload may resume traffic."
+    )
+    verbose_router_logger.error("%s", text)
+    schedule_feishu_text_alert(text)
 
-    Only DB-stored models have a row; a config.yaml deployment is blocked in this process
-    only and comes back on the next config reload. No-op outside the proxy.
-    """
+
+async def _write_block(proxy_module: object, deployment_id: str, revision: str) -> bool:
+    from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+    from litellm.repositories.model_repository import ModelRepository
+
+    prisma_client: Final = _attribute(proxy_module, "prisma_client")
+    if prisma_client is None:
+        raise ConnectionError("Proxy database client is unavailable")
+    prisma: Final = cast("PrismaClient", prisma_client)  # cast-ok: proxy module is optional in the SDK
+    table: Final = ModelRepository(WriterPinnedClient(prisma.db)).table
+    row: Final = await table.find_unique(where={"model_id": deployment_id})
+    if row is None or row.blocked or deployment_revision(deployment_id, row.updated_at) != revision:
+        return False
+    # The config-sync wrapper publishes this write. Protect the gap between the read and
+    # write, including a simultaneous manual unblock or a credential rotation on a peer.
+    updated: Final = await table.update(
+        where={"model_id": deployment_id, "updated_at": row.updated_at, "blocked": False},
+        data={"blocked": True},
+    )
+    return updated is not None
+
+
+async def persist_blocked_deployment(
+    deployment_id: str, revision: str, *, retry_delays: tuple[float, ...] = (0.5, 2.0, 8.0, 30.0)
+) -> bool:
+    """Retry transient DB failures without ever targeting a replacement deployment."""
     # sys.modules rather than an import: the SDK must not pull the proxy's fastapi
     # dependency chain in, as litellm/passthrough/timeout_utils.py does for the same reason.
     proxy_module: Final = sys.modules.get("litellm.proxy.proxy_server")
     if proxy_module is None:
         return False
-    prisma_client: Final = _attribute(proxy_module, "prisma_client")
-    if prisma_client is None or _attribute(proxy_module, "store_model_in_db") is not True:
-        return False
+    for attempt, delay in enumerate((0.0, *retry_delays)):
+        if delay:
+            await asyncio.sleep(delay)
+        if _attribute(proxy_module, "store_model_in_db") is not True:
+            return False
+        try:
+            return await _write_block(proxy_module, deployment_id, revision)
+        except Exception as exc:  # noqa: BLE001  # background write, never log the connection string
+            if attempt == len(retry_delays):
+                _report_persistence_failure(deployment_id, type(exc).__name__)
+                return False
+            verbose_router_logger.warning(
+                "Retrying DB block for deployment %s after %s (attempt %s)",
+                deployment_id,
+                type(exc).__name__,
+                attempt + 1,
+            )
+    return False
 
-    from litellm.proxy.utils import PrismaClient
-    from litellm.repositories.model_repository import ModelRepository
 
-    prisma: Final = cast("PrismaClient", prisma_client)  # cast-ok: value read off the proxy module
-    try:
-        # ModelRepository.table is wrapped for config sync, so this update publishes the
-        # change to peer pods on its own; no explicit broadcast needed here.
-        await ModelRepository(prisma).table.update(
-            where={"model_id": deployment_id},
-            data={"blocked": True},
-        )
-    except Exception as e:  # noqa: BLE001  # persistence is best effort; the in-memory flag already applies
-        verbose_router_logger.warning("Could not mark deployment %s blocked in the DB: %s", deployment_id, e)
-        return False
-    return True
-
-
-def _schedule_blocked_persistence(deployment_id: str) -> None:
+def _schedule_blocked_persistence(deployment_id: str, revision: str) -> None:
     try:
         loop: Final = asyncio.get_running_loop()
     except RuntimeError:
         # The sync router path has no loop. The proxy is fully async, so this only skips
         # the DB write for SDK callers, which have no proxy DB to write to anyway.
         return
-    loop.create_task(persist_blocked_deployment(deployment_id))
+    task: Final = loop.create_task(persist_blocked_deployment(deployment_id, revision))
+    _PENDING_WRITES.add(task)
+    task.add_done_callback(_PENDING_WRITES.discard)

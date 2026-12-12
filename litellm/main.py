@@ -159,10 +159,12 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_att
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_profile_thinking_fallback,
     bedrock_route_for_request,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_application_inference_profile_arn,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -4806,6 +4808,11 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
             buffered_stream_fallback=(
                 partial(_buffered_stream_fallback, converse_params, dict(litellm_params))
                 if converse_uses_native_output
+                else None
+            ),
+            profile_thinking_fallback=(
+                partial(bedrock_profile_thinking_fallback, converse_model, converse_params, dict(litellm_params))
+                if is_bedrock_application_inference_profile_arn(converse_model)
                 else None
             ),
         )

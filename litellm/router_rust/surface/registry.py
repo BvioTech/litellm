@@ -52,7 +52,7 @@ from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm import exceptions as litellm_exceptions
 from litellm import get_secret_str
@@ -1591,6 +1591,26 @@ class HostRegistry(HostModelInfo):
             self.checks.sync_deployment_budget(build.result)
         self._on_change()
         return build.result
+
+    def block_if_unchanged(self, attempted: Mapping[str, object]) -> Deployment | None:
+        try:
+            original: Final = Deployment.model_validate(attempted)
+        except (TypeError, ValidationError):
+            return None
+        if not original.model_info.id:
+            return None
+        with self._deployment_index_lock:
+            current: Final = self._core_get_deployment(original.model_info.id)
+            if current is None or current.model_info.blocked or not _same_backend(original, current):
+                return None
+            if (
+                current.model_info.updated_at != original.model_info.updated_at
+                or current.model_info.get("_db_revision") != original.model_info.get("_db_revision")
+                or current.model_info.db_model != original.model_info.db_model
+            ):
+                return None
+            paused: Final = current.model_info.model_copy(update={"blocked": True})
+            return self._core_upsert_deployment(current.model_copy(update={"model_info": paused}))
 
     def _core_upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         """Add or replace one deployment (``_upsert_deployment``)."""
