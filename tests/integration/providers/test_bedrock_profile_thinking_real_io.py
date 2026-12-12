@@ -125,6 +125,30 @@ async def test_opaque_profile_budget_is_only_used_after_explicit_adaptive_reject
             router.reset()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+async def test_profile_stream_keeps_bedrock_usage_when_metadata_omits_latency(sync: bool) -> None:
+    with wire_server(_success) as wire:
+        router: Final = _router(wire.url)
+        kwargs: Final = dict(
+            model="profile",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        try:
+            chunks: Final = (
+                list(router.completion(**kwargs))
+                if sync
+                else [chunk async for chunk in await router.acompletion(**kwargs)]
+            )
+            usages: Final = [chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None]
+            assert [(u.prompt_tokens, u.completion_tokens, u.total_tokens) for u in usages] == [(12, 1, 13)]
+            assert len(wire.drain()) == 1
+        finally:
+            router.reset()
+
+
 @pytest.mark.parametrize(
     "status,message,base_model,limit,attempts",
     [

@@ -283,10 +283,23 @@ def test_converse_streaming_usage_uses_provider_thinking_tokens():
     ]
 
     decoder = AWSEventStreamDecoder(model="bedrock/anthropic.claude-opus-4-7")
-    parsed = [decoder.converse_chunk_parser(chunk) for chunk in chunks]
+    parsed = [decoder.chunk_parser(chunk) for chunk in chunks]
 
     usage = parsed[-1].usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (40, 3002, 3042)
     assert usage.completion_tokens_details.reasoning_tokens == 1033
+
+
+@pytest.mark.parametrize("details", [{}, {"metrics": {"latencyMs": 8}}])
+def test_converse_metadata_counts_cached_input_without_requiring_latency(details: dict[str, object]) -> None:
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/anthropic.claude-opus-4-7")
+    usage: Final = {"inputTokens": 10, "outputTokens": 2, "cacheReadInputTokens": 6, "cacheWriteInputTokens": 3}
+    chunk: Final = decoder.chunk_parser({"usage": usage, **details})
+
+    assert isinstance(chunk, ModelResponseStream)
+    assert (chunk.usage.prompt_tokens, chunk.usage.completion_tokens, chunk.usage.total_tokens) == (19, 2, 21)
+    assert chunk.usage.prompt_tokens_details.cached_tokens == 6
+    assert chunk.usage.prompt_tokens_details.cache_creation_tokens == 3
 
 
 @pytest.mark.asyncio

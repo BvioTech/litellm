@@ -428,6 +428,11 @@ def make_sync_call(
         raise BedrockError(status_code=500, message=str(e))
 
 
+def _has_converse_token_counts(value: object) -> bool:
+    usage: Final = object_mapping(value)
+    return usage is not None and type(usage.get("inputTokens")) is int and type(usage.get("outputTokens")) is int
+
+
 class AWSEventStreamDecoder:
     def __init__(self, model: str, json_mode: bool | None = False) -> None:
         ensure_optional_import("botocore")
@@ -775,6 +780,8 @@ class AWSEventStreamDecoder:
         elif chunk_data.get("completionReason", None):
             is_finished = True
             finish_reason = chunk_data["completionReason"]
+        elif "usage" in chunk_data and _has_converse_token_counts(chunk_data["usage"]):
+            return self.converse_chunk_parser(chunk_data=chunk_data)
         return GChunk(
             text=text,
             is_finished=is_finished,

@@ -293,7 +293,8 @@ def _spend_row(request_id: str) -> dict[str, JsonValue]:
     assert request_id, "No id to look the spend row up by"
     (row,) = eventually(
         lambda: read_rows(
-            'SELECT request_id, status, call_type, end_user FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+            'SELECT request_id, status, call_type, end_user, prompt_tokens, completion_tokens, total_tokens '
+            'FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
             (request_id,),
         ),
         lambda found: len(found) >= 1,
@@ -448,15 +449,17 @@ def _assert_text_stream(gateway: Gateway, endpoint: Endpoint, frames: bytes) -> 
             case "chat":
                 assert _chat_text(payloads) == _ANSWER, streamed.text
                 assert _finish_reasons(payloads)[-1] == "stop", streamed.text
-                _success_row(_chat_id(payloads))
+                row = _success_row(_chat_id(payloads))
             case "messages":
                 assert _messages_text(payloads) == _ANSWER, streamed.text
                 assert _sse_events(streamed.lines)[-1] == "message_stop", streamed.text
-                _success_row(_message_id(payloads))
+                row = _success_row(_message_id(payloads))
             case "responses":
                 assert _responses_text(payloads) == _ANSWER, streamed.text
                 assert str(payloads[-1]["type"]) == "response.completed", streamed.text
-                assert _success_row(_completed_response_id(payloads))["end_user"] == marker
+                row = _success_row(_completed_response_id(payloads))
+                assert row["end_user"] == marker
+        assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (11, 4, 15)
         _assert_stream_request(wire)
 
 
