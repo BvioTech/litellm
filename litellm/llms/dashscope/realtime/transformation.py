@@ -39,6 +39,7 @@ from litellm._logging import verbose_logger
 
 DEFAULT_DASHSCOPE_QWEN38_VOICE: Final[str] = "Tina"
 DEFAULT_DASHSCOPE_LEGACY_VOICE: Final[str] = "Cherry"
+DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL: Final[str] = "qwen3-asr-flash-realtime"
 
 OPENAI_STOCK_REALTIME_VOICES: Final[frozenset[str]] = frozenset(
     {"alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"}
@@ -177,6 +178,70 @@ def _as_json_dict(mapping: Mapping[str, Any]) -> dict[str, Any]:  # mutable-ok: 
     return mapping if isinstance(mapping, dict) else _to_json_dict(tuple(mapping.items()))
 
 
+_G711_AUDIO_FORMATS: Final[frozenset[str]] = frozenset({"g711_ulaw", "g711_alaw"})
+_G711_TO_GA_MEDIA_TYPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "g711_ulaw": "audio/pcmu",
+        "g711_alaw": "audio/pcma",
+    }
+)
+
+
+def _ulaw_byte_to_int16(byte_val: int) -> int:
+    u: Final = (~byte_val) & 0xFF
+    sign: Final = u & 0x80
+    exponent: Final = (u >> 4) & 0x07
+    mantissa: Final = u & 0x0F
+    magnitude: Final = (((mantissa << 3) + 0x84) << exponent) - 0x84
+    return -magnitude if sign else magnitude
+
+
+def _alaw_byte_to_int16(byte_val: int) -> int:
+    a: Final = byte_val ^ 0x55
+    sign: Final = a & 0x80
+    exponent: Final = (a >> 4) & 0x07
+    mantissa: Final = a & 0x0F
+    magnitude: Final = ((mantissa << 4) + 8) if exponent == 0 else (((mantissa << 4) + 0x108) << (exponent - 1))
+    return magnitude if sign else -magnitude
+
+
+_ULAW_DECODE_TABLE: Final[tuple[int, ...]] = tuple(_ulaw_byte_to_int16(b) for b in range(256))
+_ALAW_DECODE_TABLE: Final[tuple[int, ...]] = tuple(_alaw_byte_to_int16(b) for b in range(256))
+
+
+class _G711ToPcm16kTranscoder:
+    """Stateful ITU-T G.711 (8 kHz u-law/A-law) to 16 kHz mono s16le PCM transcoder."""
+
+    def __init__(self, codec: str) -> None:
+        self._table: Final[tuple[int, ...]] = _ULAW_DECODE_TABLE if codec == "g711_ulaw" else _ALAW_DECODE_TABLE
+        self._has_prev: bool = False
+        self._prev: int = 0
+
+    def reset(self) -> None:
+        self._has_prev = False
+        self._prev = 0
+
+    def process(self, g711_bytes: bytes) -> bytes:
+        if not g711_bytes:
+            return b""
+        table: Final = self._table
+        out: Final = array.array("h")
+        prev = self._prev  # rebind-ok: sliding sample state for 1:2 interpolation
+        has_prev = self._has_prev  # rebind-ok: tracks first sample in stream
+        for b in g711_bytes:
+            sample: Final = table[b]
+            mid: Final = _clamp_int16((prev + sample + 1) >> 1) if has_prev else sample
+            out.append(mid)
+            out.append(sample)
+            prev = sample
+            has_prev = True
+        self._prev = prev
+        self._has_prev = has_prev
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out.tobytes()
+
+
 class _Pcm16Downsampler24kTo16k:
     """Stateful 3:2 mono signed 16-bit LE PCM downsampler (24 kHz -> 16 kHz)."""
 
@@ -235,12 +300,14 @@ class DashScopeRealtimeNormalizer:
         self._client_wants_beta: bool = bool(client_wants_beta)
         self._default_voice: str = default_dashscope_voice_for_model(self._model)
         self._client_input_sample_rate: int = 24000
+        self._client_input_channels: int = 1
         self._client_input_audio_format: str = "pcm"
         self._voice_configured: bool = False
         self._in_format_configured: bool = False
         self._out_format_configured: bool = False
         self._auto_vad_enabled: bool = True
         self._downsampler = _Pcm16Downsampler24kTo16k()
+        self._g711_transcoder: _G711ToPcm16kTranscoder | None = None
         self._current_response_id: str | None = None
         self._current_output_item_id: str | None = None
         self._response_create_seq: int = 0
@@ -260,12 +327,16 @@ class DashScopeRealtimeNormalizer:
     def should_drop(self, event: object) -> bool:
         return isinstance(event, Mapping) and event.get("type") == "ping"
 
-    def gate_turn_detection(self, turn_detection: object, /) -> Mapping[str, object]:
+    def gate_turn_detection(
+        self,
+        turn_detection: object,
+        /,
+    ) -> dict[str, object]:  # mutable-ok: RealTimeStreaming serializes returned dict with json.dumps
         self._auto_vad_enabled = False
         base: Final = self._normalize_turn_detection(turn_detection)
         if base is None:
-            return MappingProxyType({"type": "server_vad", "create_response": False})
-        return MappingProxyType(_to_json_dict((*base.items(), ("create_response", False))))
+            return _to_json_dict((("type", "server_vad"), ("create_response", False)))
+        return _to_json_dict((*base.items(), ("create_response", False)))
 
     @property
     def deletes_conversation_items(self) -> bool:
@@ -286,7 +357,18 @@ class DashScopeRealtimeNormalizer:
             else _EMPTY_MAPPING
         )
 
-        self._detect_client_input_sample_rate(session, audio_input)
+        # Validate output audio format early before mutating any session input state.
+        has_out_fmt: Final = "format" in audio_output or "output_audio_format" in session
+        raw_out_fmt: Final = (
+            audio_output.get("format") if "format" in audio_output else session.get("output_audio_format")
+        )
+        normalized_out_fmt: Final = self._normalize_audio_format(raw_out_fmt) if has_out_fmt else "pcm"
+        if has_out_fmt and normalized_out_fmt in _G711_AUDIO_FORMATS:
+            raise ValueError(
+                f"DashScope Realtime does not support output_audio_format='{normalized_out_fmt}'; use pcm/pcm16."
+            )
+
+        self._detect_client_input_audio_params(session, audio_input)
 
         # 1. Modalities: DashScope expects flat ["text", "audio"] or ["text"]
         raw_modalities: Final = (
@@ -312,28 +394,73 @@ class DashScopeRealtimeNormalizer:
         else:
             voice_items = ()
 
-        # 3. Audio formats: DashScope accepts "pcm" (not OpenAI's "pcm16"/"pcm24").
-        # Only supply defaults when not already configured by an earlier update.
+        # 3. Audio formats: DashScope accepts flat "pcm" (16 kHz mono) or nested
+        # audio.input.format for native 16 kHz multi-channel PCM. G.711 input is
+        # transcoded to 16 kHz PCM16 on the fly because DashScope's audio decoder
+        # rejects compressed G.711 frames.
         has_in_fmt: Final = "format" in audio_input or "input_audio_format" in session
+        has_channel_or_rate_override: Final = any(
+            k in session for k in ("input_audio_channels", "channels", "input_audio_sample_rate", "sample_rate")
+        )
         in_fmt_items: Final[tuple[tuple[str, Any], ...]]
-        if has_in_fmt or (wants_audio_output and not self._in_format_configured):
-            raw_in_fmt: Final = audio_input.get("format") if "format" in audio_input else session.get("input_audio_format")
+        if has_in_fmt or has_channel_or_rate_override or (wants_audio_output and not self._in_format_configured):
+            raw_in_fmt: Final = (
+                audio_input.get("format")
+                if "format" in audio_input
+                else (
+                    session.get("input_audio_format")
+                    if "input_audio_format" in session
+                    else self._client_input_audio_format
+                )
+            )
             normalized_in_fmt: Final = self._normalize_audio_format(raw_in_fmt)
             self._client_input_audio_format = normalized_in_fmt
             self._in_format_configured = True
-            if normalized_in_fmt != "pcm":
+            if normalized_in_fmt in _G711_AUDIO_FORMATS:
                 self._downsampler.reset()
-            in_fmt_items = (("input_audio_format", normalized_in_fmt),)
+                self._g711_transcoder = _G711ToPcm16kTranscoder(normalized_in_fmt)
+                in_fmt_items = (("input_audio_format", "pcm"),)
+            else:
+                self._g711_transcoder = None
+                if normalized_in_fmt != "pcm":
+                    self._downsampler.reset()
+                    in_fmt_items = (("input_audio_format", normalized_in_fmt),)
+                elif self._client_input_channels > 1:
+                    self._downsampler.reset()
+                    in_fmt_items = (
+                        (
+                            "audio",
+                            _to_json_dict(
+                                (
+                                    (
+                                        "input",
+                                        _to_json_dict(
+                                            (
+                                                (
+                                                    "format",
+                                                    _to_json_dict(
+                                                        (
+                                                            ("type", "pcm"),
+                                                            ("sample_rate", self._client_input_sample_rate),
+                                                            ("channels", self._client_input_channels),
+                                                        )
+                                                    ),
+                                                ),
+                                            )
+                                        ),
+                                    ),
+                                )
+                            ),
+                        ),
+                    )
+                else:
+                    in_fmt_items = (("input_audio_format", "pcm"),)
         else:
             in_fmt_items = ()
 
-        has_out_fmt: Final = "format" in audio_output or "output_audio_format" in session
         out_fmt_items: Final[tuple[tuple[str, Any], ...]]
         if has_out_fmt or (wants_audio_output and not self._out_format_configured):
-            raw_out_fmt: Final = (
-                audio_output.get("format") if "format" in audio_output else session.get("output_audio_format")
-            )
-            out_fmt_items = (("output_audio_format", self._normalize_audio_format(raw_out_fmt)),)
+            out_fmt_items = (("output_audio_format", normalized_out_fmt),)
             self._out_format_configured = True
         else:
             out_fmt_items = ()
@@ -413,10 +540,23 @@ class DashScopeRealtimeNormalizer:
             return _as_json_dict(event)
 
         if event_type == "input_audio_buffer.append":
-            if self._client_input_audio_format != "pcm" or self._client_input_sample_rate != 24000:
-                return _as_json_dict(event)
             audio_b64: Final = event.get("audio")
             if not isinstance(audio_b64, str) or not audio_b64:
+                return _as_json_dict(event)
+            if self._client_input_audio_format in _G711_AUDIO_FORMATS and self._g711_transcoder is not None:
+                try:
+                    raw_g711: Final = base64.b64decode(audio_b64)
+                except Exception:
+                    return _as_json_dict(event)
+                pcm_16k: Final = self._g711_transcoder.process(raw_g711)
+                if not pcm_16k:
+                    return None
+                return _to_json_dict((*event.items(), ("audio", base64.b64encode(pcm_16k).decode("ascii"))))
+            if (
+                self._client_input_audio_format != "pcm"
+                or self._client_input_sample_rate != 24000
+                or self._client_input_channels != 1
+            ):
                 return _as_json_dict(event)
             try:
                 raw_pcm: Final = base64.b64decode(audio_b64)
@@ -429,6 +569,8 @@ class DashScopeRealtimeNormalizer:
 
         if event_type in ("input_audio_buffer.clear", "input_audio_buffer.commit"):
             self._downsampler.reset()
+            if self._g711_transcoder is not None:
+                self._g711_transcoder.reset()
             return _as_json_dict(event)
 
         if event_type == "conversation.item.create":
@@ -491,42 +633,80 @@ class DashScopeRealtimeNormalizer:
     # Helpers: client -> DashScope
     # -----------------------------------------------------------------------
 
-    def _detect_client_input_sample_rate(
+    @staticmethod
+    def _parse_optional_positive_int(raw: object) -> int | None:
+        if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):
+            return None
+        try:
+            parsed: Final = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed >= 1 else None
+
+    def _detect_client_input_audio_params(
         self,
         session: Mapping[str, Any],
         audio_input: Mapping[str, Any],
     ) -> None:
         fmt: Final = audio_input.get("format")
-        has_explicit_rate: Final = (
-            (isinstance(fmt, Mapping) and fmt.get("rate") is not None)
-            or session.get("input_audio_sample_rate") is not None
-        )
-        if has_explicit_rate:
-            raw_rate: Final = (
-                fmt.get("rate")
-                if isinstance(fmt, Mapping) and fmt.get("rate") is not None
-                else session.get("input_audio_sample_rate")
-            )
-            if not isinstance(raw_rate, (int, float, str)) or isinstance(raw_rate, bool):
-                return
-            try:
-                parsed: Final = int(raw_rate)
-            except (TypeError, ValueError):
-                return
-            if parsed in (16000, 24000):
-                if parsed != self._client_input_sample_rate:
-                    self._downsampler.reset()
-                self._client_input_sample_rate = parsed
-            return
-
-        # If the client switches/sets a PCM input format without declaring a sample rate,
-        # reset back to OpenAI's default 24 kHz so a prior 16 kHz setting does not linger.
         has_in_fmt: Final = "format" in audio_input or "input_audio_format" in session
-        if has_in_fmt:
-            raw_fmt: Final = audio_input.get("format") if "format" in audio_input else session.get("input_audio_format")
-            if self._normalize_audio_format(raw_fmt) == "pcm" and self._client_input_sample_rate != 24000:
-                self._downsampler.reset()
-                self._client_input_sample_rate = 24000
+        raw_fmt: Final = audio_input.get("format") if "format" in audio_input else session.get("input_audio_format")
+        effective_fmt: Final = self._normalize_audio_format(raw_fmt) if has_in_fmt else self._client_input_audio_format
+        effective_is_pcm: Final = effective_fmt == "pcm"
+
+        raw_channels: Final = (
+            fmt.get("channels")
+            if isinstance(fmt, Mapping) and fmt.get("channels") is not None
+            else (
+                session.get("input_audio_channels")
+                if session.get("input_audio_channels") is not None
+                else session.get("channels")
+            )
+        )
+        parsed_channels: Final = self._parse_optional_positive_int(raw_channels)
+        next_channels: Final = (
+            parsed_channels if parsed_channels is not None else (1 if has_in_fmt else self._client_input_channels)
+        )
+        if effective_fmt in _G711_AUDIO_FORMATS and next_channels > 1:
+            raise ValueError(
+                f"DashScope Realtime G.711 input '{effective_fmt}' only supports mono audio (got channels={next_channels})."
+            )
+
+        raw_rate: Final = (
+            fmt.get("rate")
+            if isinstance(fmt, Mapping) and fmt.get("rate") is not None
+            else (
+                fmt.get("sample_rate")
+                if isinstance(fmt, Mapping) and fmt.get("sample_rate") is not None
+                else (
+                    session.get("input_audio_sample_rate")
+                    if session.get("input_audio_sample_rate") is not None
+                    else session.get("sample_rate")
+                )
+            )
+        )
+        parsed_rate: Final = self._parse_optional_positive_int(raw_rate)
+        if effective_is_pcm and next_channels > 1 and raw_rate is not None and parsed_rate != 16000:
+            raise ValueError(
+                f"DashScope Realtime multi-channel PCM input requires 16000 Hz sample_rate "
+                f"(got {raw_rate!r}, channels={next_channels})."
+            )
+        next_rate: Final = (
+            parsed_rate
+            if parsed_rate in (16000, 24000)
+            else (24000 if raw_rate is None and has_in_fmt and effective_is_pcm else self._client_input_sample_rate)
+        )
+
+        if effective_is_pcm and next_channels > 1 and next_rate != 16000:
+            raise ValueError(
+                f"DashScope Realtime multi-channel PCM input requires 16000 Hz sample_rate "
+                f"(got {next_rate} Hz, channels={next_channels})."
+            )
+
+        if next_channels != self._client_input_channels or next_rate != self._client_input_sample_rate:
+            self._downsampler.reset()
+        self._client_input_channels = next_channels
+        self._client_input_sample_rate = next_rate
 
     @staticmethod
     def _normalize_modalities(raw_modalities: object) -> tuple[str, ...] | None:
@@ -626,10 +806,11 @@ class DashScopeRealtimeNormalizer:
             return None
         if model.lower().startswith(_OPENAI_TRANSCRIPTION_MODEL_PREFIXES):
             verbose_logger.debug(
-                "DashScope Realtime: dropping OpenAI-only input transcription model '%s'",
+                "DashScope Realtime: remapping OpenAI input transcription model '%s' to '%s'",
                 model,
+                DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL,
             )
-            return None
+            return _to_json_dict((*raw_trans.items(), ("model", DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL)))
         return _to_json_dict(tuple(raw_trans.items()))
 
     @staticmethod
@@ -676,14 +857,24 @@ class DashScopeRealtimeNormalizer:
         )
 
         item_override: Final[tuple[tuple[str, Any], ...]]
-        if self._client_input_audio_format == "pcm" and self._client_input_sample_rate == 24000:
+        needs_g711_item_transcode: Final = self._client_input_audio_format in _G711_AUDIO_FORMATS
+        needs_pcm_item_downsample: Final = (
+            self._client_input_audio_format == "pcm"
+            and self._client_input_sample_rate == 24000
+            and self._client_input_channels == 1
+        )
+        if needs_g711_item_transcode or needs_pcm_item_downsample:
             content: Final = item.get("content")
             if isinstance(content, (list, tuple)):
-                patched_blocks: Final = tuple(self._resample_input_audio_block(block) for block in content)
-                if any(new_b is not old_b for new_b, old_b in zip(patched_blocks, content)):
-                    patched_item: Final = _to_json_dict(
-                        (*item.items(), ("content", list(patched_blocks)))
+                patched_blocks: Final = tuple(
+                    self._transcode_input_audio_block(
+                        block,
+                        codec=self._client_input_audio_format if needs_g711_item_transcode else "pcm",
                     )
+                    for block in content
+                )
+                if any(new_b is not old_b for new_b, old_b in zip(patched_blocks, content)):
+                    patched_item: Final = _to_json_dict((*item.items(), ("content", list(patched_blocks))))
                     item_override = (("item", patched_item),)
                 else:
                     item_override = ()
@@ -788,20 +979,24 @@ class DashScopeRealtimeNormalizer:
         return event
 
     @staticmethod
-    def _resample_input_audio_block(block: object) -> object:
+    def _transcode_input_audio_block(block: object, *, codec: str) -> object:
         if not isinstance(block, Mapping) or block.get("type") != "input_audio":
             return block
         audio_b64: Final = block.get("audio")
         if not isinstance(audio_b64, str) or not audio_b64:
             return block
         try:
-            raw_pcm: Final = base64.b64decode(audio_b64, validate=True)
+            raw_audio: Final = base64.b64decode(audio_b64, validate=True)
         except Exception:
             return block
-        resampled: Final = _Pcm16Downsampler24kTo16k().process(raw_pcm)
-        if not resampled:
+        converted: Final = (
+            _G711ToPcm16kTranscoder(codec).process(raw_audio)
+            if codec in _G711_AUDIO_FORMATS
+            else _Pcm16Downsampler24kTo16k().process(raw_audio)
+        )
+        if not converted:
             return block
-        return _to_json_dict((*block.items(), ("audio", base64.b64encode(resampled).decode("ascii"))))
+        return _to_json_dict((*block.items(), ("audio", base64.b64encode(converted).decode("ascii"))))
 
     def _enqueue_pending_metadata(
         self,
@@ -830,18 +1025,28 @@ class DashScopeRealtimeNormalizer:
             self._enqueue_pending_metadata(event_id, None)
             return _to_json_dict((*event.items(), *event_id_override)) if event_id_override else _as_json_dict(event)
 
-        raw_metadata: Final = raw_resp.get("metadata")
-        queued_meta: Final[Mapping[str, Any] | None] = (
-            MappingProxyType(_to_json_dict(tuple(raw_metadata.items()))) if isinstance(raw_metadata, Mapping) else None
-        )
-        self._enqueue_pending_metadata(event_id, queued_meta)
-
         raw_audio: Final = raw_resp.get("audio")
         audio_out: Final[Mapping[str, Any]] = (
             raw_audio["output"]
             if isinstance(raw_audio, Mapping) and isinstance(raw_audio.get("output"), Mapping)
             else _EMPTY_MAPPING
         )
+        has_resp_out_fmt: Final = "format" in audio_out or "output_audio_format" in raw_resp
+        raw_resp_out_fmt: Final = (
+            audio_out.get("format") if "format" in audio_out else raw_resp.get("output_audio_format")
+        )
+        if has_resp_out_fmt:
+            norm_resp_out_fmt: Final = self._normalize_audio_format(raw_resp_out_fmt)
+            if norm_resp_out_fmt in _G711_AUDIO_FORMATS:
+                raise ValueError(
+                    f"DashScope Realtime does not support output_audio_format='{norm_resp_out_fmt}'; use pcm/pcm16."
+                )
+
+        raw_metadata: Final = raw_resp.get("metadata")
+        queued_meta: Final[Mapping[str, Any] | None] = (
+            MappingProxyType(_to_json_dict(tuple(raw_metadata.items()))) if isinstance(raw_metadata, Mapping) else None
+        )
+        self._enqueue_pending_metadata(event_id, queued_meta)
         raw_voice: Final = audio_out.get("voice") if "voice" in audio_out else raw_resp.get("voice")
         voice_override: Final[tuple[tuple[str, Any], ...]] = (
             (("voice", self._normalize_voice(raw_voice.strip())),)
@@ -993,9 +1198,16 @@ class DashScopeRealtimeNormalizer:
             return event
 
         if self._client_wants_beta:
-            beta_in_fmt: Final[tuple[tuple[str, Any], ...]] = (
-                (("input_audio_format", "pcm16"),) if raw_session.get("input_audio_format") == "pcm" else ()
-            )
+            beta_in_fmt: Final[tuple[tuple[str, Any], ...]]
+            if raw_session.get("input_audio_format") == "pcm":
+                beta_in_name: Final = (
+                    self._client_input_audio_format
+                    if self._client_input_audio_format in _G711_AUDIO_FORMATS
+                    else "pcm16"
+                )
+                beta_in_fmt = (("input_audio_format", beta_in_name),)
+            else:
+                beta_in_fmt = ()
             beta_out_fmt: Final[tuple[tuple[str, Any], ...]] = (
                 (("output_audio_format", "pcm16"),) if raw_session.get("output_audio_format") == "pcm" else ()
             )
@@ -1005,14 +1217,26 @@ class DashScopeRealtimeNormalizer:
             return _to_json_dict((*event.items(), ("session", beta_session)))
 
         # Reuse RealTimeStreaming's shared beta -> GA session mapping. Advertise
-        # the client-facing PCM input rate (24 kHz when the proxy resamples, or
-        # 16 kHz once the client explicitly configured 16 kHz) so GA clients that
-        # follow session.created never double-downsample.
-        ga_in_fmt: Final[tuple[tuple[str, Any], ...]] = (
-            (("input_audio_format", _to_json_dict((("type", "audio/pcm"), ("rate", self._client_input_sample_rate)))),)
-            if raw_session.get("input_audio_format") == "pcm"
-            else ()
-        )
+        # the client-facing input format (G.711 media type when transcoded, or
+        # PCM with the client-facing sample rate) so GA clients never double-resample.
+        ga_in_fmt: Final[tuple[tuple[str, Any], ...]]
+        if raw_session.get("input_audio_format") == "pcm":
+            if self._client_input_audio_format in _G711_AUDIO_FORMATS:
+                ga_in_fmt = (
+                    ("input_audio_format", _to_json_dict((("type", _G711_TO_GA_MEDIA_TYPES[self._client_input_audio_format]),))),
+                )
+            else:
+                ch_items: Final[tuple[tuple[str, Any], ...]] = (
+                    (("channels", self._client_input_channels),) if self._client_input_channels > 1 else ()
+                )
+                ga_in_fmt = (
+                    (
+                        "input_audio_format",
+                        _to_json_dict((("type", "audio/pcm"), ("rate", self._client_input_sample_rate), *ch_items)),
+                    ),
+                )
+        else:
+            ga_in_fmt = ()
         ga_out_fmt: Final[tuple[tuple[str, Any], ...]] = (
             (("output_audio_format", _to_json_dict((("type", "audio/pcm"), ("rate", 24000)))),)
             if raw_session.get("output_audio_format") == "pcm"

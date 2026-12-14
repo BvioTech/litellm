@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlparse
 
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
     billed_cache_read_rate,
@@ -21,8 +22,56 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     parse_prompt_tokens_details,
 )
 from litellm.rust_bridge._native import NativePrices
-from litellm.types.utils import CacheCreationTokenDetails, Usage
+from litellm.types.utils import CacheCreationTokenDetails, ModelInfo, Usage
 from litellm.utils import get_model_info
+
+_DASHSCOPE_BEIJING_HOSTS: Final[frozenset[str]] = frozenset({"dashscope.aliyuncs.com"})
+_DASHSCOPE_INTL_HOST_MARKERS: Final[tuple[str, ...]] = (
+    "dashscope-intl.",
+    "dashscope-us.",
+    ".ap-southeast-",
+    ".us-",
+)
+
+
+def _is_dashscope_beijing_endpoint(api_base: str | None, custom_llm_provider: str) -> bool:
+    if isinstance(api_base, str) and api_base.strip():
+        host: Final = (urlparse(api_base.strip()).hostname or "").lower()
+        if any(marker in host for marker in _DASHSCOPE_INTL_HOST_MARKERS):
+            return False
+        if host in _DASHSCOPE_BEIJING_HOSTS or ".cn-beijing." in host or host.startswith("cn-beijing."):
+            return True
+        return False
+    return custom_llm_provider == "qwen_ai_platform"
+
+
+_DASHSCOPE_PROVIDER_PREFIXES: Final[tuple[str, ...]] = (
+    "dashscope/",
+    "qwencloud/",
+    "qwen_ai_platform/",
+)
+
+
+def _strip_dashscope_provider_prefix(model: str) -> str:
+    lowered: Final = model.lower()
+    for prefix in _DASHSCOPE_PROVIDER_PREFIXES:
+        if lowered.startswith(prefix):
+            return model[len(prefix) :]
+    return model
+
+
+def _resolve_dashscope_model_info(
+    model: str,
+    custom_llm_provider: str,
+    api_base: str | None,
+) -> ModelInfo:
+    bare_model: Final = _strip_dashscope_provider_prefix(model)
+    if _is_dashscope_beijing_endpoint(api_base, custom_llm_provider) and not bare_model.startswith("cn-beijing/"):
+        try:
+            return get_model_info(model=f"cn-beijing/{bare_model}", custom_llm_provider="dashscope")
+        except Exception:
+            pass
+    return get_model_info(model=model, custom_llm_provider=custom_llm_provider)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +112,7 @@ def cost_per_token(
     usage: Usage,
     custom_llm_provider: str = "dashscope",
     current_time: datetime | None = None,
+    api_base: str | None = None,
 ) -> tuple[float, float]:
     """
     Calculate cost per token for Dashscope models.
@@ -75,11 +125,16 @@ def cost_per_token(
         usage: LiteLLM Usage block
         custom_llm_provider: The provider id the request resolved to; dashscope or one of its brand aliases
         current_time: The moment the request is billed at; defaults to now, UTC
+        api_base: Optional deployment API base URL used to select regional pricing (e.g. China Beijing vs Singapore)
 
     Returns:
         Tuple[float, float] - (prompt_cost_in_usd, completion_cost_in_usd)
     """
-    model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    model_info: Final = _resolve_dashscope_model_info(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
+    )
     if model_info.get("mode") == "realtime" or (
         model_info.get("input_cost_per_audio_token") is not None
         or model_info.get("output_cost_per_audio_token") is not None

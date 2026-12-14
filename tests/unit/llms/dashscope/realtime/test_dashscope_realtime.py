@@ -19,6 +19,7 @@ from litellm.llms.dashscope.realtime.handler import (
 from litellm.llms.dashscope.realtime.transformation import (
     DEFAULT_DASHSCOPE_LEGACY_VOICE,
     DEFAULT_DASHSCOPE_QWEN38_VOICE,
+    DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL,
     DashScopeRealtimeNormalizer,
 )
 
@@ -175,7 +176,7 @@ def test_patch_outgoing_session_qwen38_wire_values():
     assert "type" not in patched
     assert "audio" not in patched
     assert "max_output_tokens" not in patched
-    assert "input_audio_transcription" not in patched
+    assert patched["input_audio_transcription"] == {"model": DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL}
 
 
 def test_patch_outgoing_session_text_only_and_explicit_null_transcription_and_legacy_voice():
@@ -206,6 +207,17 @@ def test_patch_outgoing_session_text_only_and_explicit_null_transcription_and_le
     assert legacy["input_audio_format"] == "pcm"
     assert legacy["output_audio_format"] == "pcm"
     assert legacy["input_audio_transcription"] == {"model": "qwen3-asr-flash-realtime"}
+
+    # Disable transcription with null, then re-enable with OpenAI GA & Beta model names
+    reenable_ga = norm_38.patch_outgoing_session(
+        {"audio": {"input": {"transcription": {"model": "gpt-4o-transcribe", "language": "zh"}}}}
+    )
+    assert reenable_ga["input_audio_transcription"] == {
+        "model": DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL,
+        "language": "zh",
+    }
+    reenable_beta = norm_38.patch_outgoing_session({"input_audio_transcription": {"model": "whisper-1"}})
+    assert reenable_beta["input_audio_transcription"] == {"model": DEFAULT_DASHSCOPE_TRANSCRIPTION_MODEL}
 
     # Native DashScope smart_turn_v2 must not inject server_vad-only defaults
     smart_turn = norm_38.patch_outgoing_session(
@@ -253,13 +265,106 @@ def test_audio_append_passthrough_at_16khz_and_g711_and_downsamples_at_24khz():
     assert item_evt["item"]["content"][0] == {"type": "input_text", "text": "listen"}
     assert len(_pcm16_samples(base64.b64decode(item_evt["item"]["content"][1]["audio"]))) == 320
 
-    # G.711 compressed audio must never be resampled as PCM
-    norm_g711 = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
-    norm_g711.patch_outgoing_session({"input_audio_format": "g711_ulaw"})
-    g711_frame = base64.b64encode(b"\xff\x7f\x00\x80" * 40).decode("ascii")
-    out_g711 = norm_g711.patch_outgoing_event({"type": "input_audio_buffer.append", "audio": g711_frame})
-    assert out_g711 is not None
-    assert out_g711["audio"] == g711_frame
+    # Native DashScope 16 kHz multi-channel PCM preserves audio.input.format and passes bytes unchanged
+    norm_stereo = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
+    stereo_session = norm_stereo.patch_outgoing_session(
+        {"audio": {"input": {"format": {"type": "pcm", "sample_rate": 16000, "channels": 2}}}}
+    )
+    assert stereo_session["audio"] == {"input": {"format": {"type": "pcm", "sample_rate": 16000, "channels": 2}}}
+    assert "input_audio_format" not in stereo_session
+    stereo_raw = bytes(range(256)) * 3 + bytes(range(192))  # 960 bytes stereo 16 kHz PCM
+    assert len(stereo_raw) == 960
+    stereo_b64 = base64.b64encode(stereo_raw).decode("ascii")
+    out_stereo = norm_stereo.patch_outgoing_event({"type": "input_audio_buffer.append", "audio": stereo_b64})
+    assert out_stereo is not None
+    assert base64.b64decode(out_stereo["audio"]) == stereo_raw
+
+    # Unsupported 24 kHz or 48 kHz multi-channel PCM (and partial channel updates on 24 kHz PCM) must be rejected
+    with pytest.raises(ValueError, match="multi-channel PCM"):
+        norm_stereo.patch_outgoing_session(
+            {"audio": {"input": {"format": {"type": "pcm", "sample_rate": 24000, "channels": 2}}}}
+        )
+    with pytest.raises(ValueError, match="multi-channel PCM"):
+        norm_stereo.patch_outgoing_session(
+            {"audio": {"input": {"format": {"type": "pcm", "sample_rate": 48000, "channels": 2}}}}
+        )
+    out_stereo_after_err = norm_stereo.patch_outgoing_event(
+        {"type": "input_audio_buffer.append", "audio": stereo_b64}
+    )
+    assert out_stereo_after_err is not None
+    assert base64.b64decode(out_stereo_after_err["audio"]) == stereo_raw
+
+    norm_partial_stereo = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
+    norm_partial_stereo.patch_outgoing_session({"input_audio_format": "pcm16"})
+    with pytest.raises(ValueError, match="multi-channel PCM"):
+        norm_partial_stereo.patch_outgoing_session({"input_audio_channels": 2})
+
+    # G.711 (GA audio/pcmu & audio/pcma, Beta g711_ulaw & g711_alaw) transcodes 8 kHz -> 16 kHz PCM16
+    for client_wants_beta, session_patch, expected_ga_type, expected_beta_name in (
+        (False, {"audio": {"input": {"format": {"type": "audio/pcmu"}}}}, "audio/pcmu", None),
+        (False, {"audio": {"input": {"format": {"type": "audio/pcma"}}}}, "audio/pcma", None),
+        (True, {"input_audio_format": "g711_ulaw"}, None, "g711_ulaw"),
+        (True, {"input_audio_format": "g711_alaw"}, None, "g711_alaw"),
+    ):
+        norm_g711 = DashScopeRealtimeNormalizer(
+            model="qwen3.8-omni-flash-realtime",
+            client_wants_beta=client_wants_beta,
+        )
+        patched_g711_session = norm_g711.patch_outgoing_session(session_patch)
+        assert patched_g711_session["input_audio_format"] == "pcm"
+
+        raw_g711 = b"\xff\x80\x7f\x00" * 40  # 160 bytes @ 8 kHz = 20 ms
+        g711_frame = base64.b64encode(raw_g711).decode("ascii")
+        out_g711 = norm_g711.patch_outgoing_event({"type": "input_audio_buffer.append", "audio": g711_frame})
+        assert out_g711 is not None
+        pcm_bytes = base64.b64decode(out_g711["audio"])
+        assert len(pcm_bytes) == len(raw_g711) * 4  # 8 kHz 8-bit -> 16 kHz 16-bit (320 samples = 640 bytes)
+        pcm_samples = _pcm16_samples(pcm_bytes)
+        if expected_ga_type == "audio/pcmu" or expected_beta_name == "g711_ulaw":
+            # ITU-T u-law: 0xFF -> 0, 0x80 -> +32124, midpoint -> 16062
+            assert pcm_samples[:4] == [0, 0, 16062, 32124]
+        else:
+            # ITU-T A-law: 0xFF -> +848, 0x80 -> +5504, midpoint -> +3176
+            assert pcm_samples[:4] == [848, 848, 3176, 5504]
+
+        # Splitting the same frame across two append calls yields identical interpolated PCM
+        norm_g711.patch_outgoing_event({"type": "input_audio_buffer.clear"})
+        part1 = norm_g711.patch_outgoing_event(
+            {"type": "input_audio_buffer.append", "audio": base64.b64encode(raw_g711[:3]).decode("ascii")}
+        )
+        part2 = norm_g711.patch_outgoing_event(
+            {"type": "input_audio_buffer.append", "audio": base64.b64encode(raw_g711[3:]).decode("ascii")}
+        )
+        assert part1 is not None and part2 is not None
+        assert base64.b64decode(part1["audio"]) + base64.b64decode(part2["audio"]) == pcm_bytes
+
+        g711_item = norm_g711.patch_outgoing_event(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_audio", "audio": g711_frame}],
+                },
+            }
+        )
+        assert g711_item is not None
+        assert len(base64.b64decode(g711_item["item"]["content"][0]["audio"])) == len(raw_g711) * 4
+
+        echoed = norm_g711.normalize({"type": "session.updated", "session": {"input_audio_format": "pcm"}})
+        if client_wants_beta:
+            assert echoed["session"]["input_audio_format"] == expected_beta_name
+        else:
+            assert echoed["session"]["audio"]["input"]["format"] == {"type": expected_ga_type}
+
+    with pytest.raises(ValueError, match="output_audio_format"):
+        norm_16k.patch_outgoing_session({"output_audio_format": "g711_ulaw"})
+    with pytest.raises(ValueError, match="output_audio_format"):
+        norm_16k.patch_outgoing_event(
+            {"type": "response.create", "response": {"audio": {"output": {"format": {"type": "audio/pcmu"}}}}}
+        )
+    with pytest.raises(ValueError, match="mono audio"):
+        norm_16k.patch_outgoing_session({"audio": {"input": {"format": {"type": "audio/pcmu", "channels": 2}}}})
 
     norm_24k = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
     norm_24k.patch_outgoing_session({"modalities": ["audio", "text"]})
@@ -398,19 +503,29 @@ def test_session_event_ga_and_beta_normalization_and_plural_usage_preservation()
 
 def test_model_price_map_declares_dashscope_qwen_realtime_limits_and_rates():
     with open("model_prices_and_context_window.json", encoding="utf-8") as f:
-        primary = json.load(f)["dashscope/qwen3.8-omni-flash-realtime"]
+        primary_map = json.load(f)
     with open("litellm/model_prices_and_context_window_backup.json", encoding="utf-8") as f:
-        backup = json.load(f)["dashscope/qwen3.8-omni-flash-realtime"]
+        backup_map = json.load(f)
 
-    assert primary == backup
-    assert primary["mode"] == "realtime"
-    assert primary["litellm_provider"] == "dashscope"
-    assert primary["max_input_tokens"] > 0
-    assert primary["max_output_tokens"] > 0
-    assert primary["input_cost_per_token"] > 0
-    assert primary["output_cost_per_token"] > 0
-    assert primary["input_cost_per_audio_token"] > 0
-    assert primary["output_cost_per_audio_token"] > 0
+    for key in (
+        "dashscope/qwen3.8-omni-flash-realtime",
+        "dashscope/cn-beijing/qwen3.8-omni-flash-realtime",
+    ):
+        primary = primary_map[key]
+        backup = backup_map[key]
+        assert primary == backup
+        assert primary["mode"] == "realtime"
+        assert primary["litellm_provider"] == "dashscope"
+        assert primary["max_input_tokens"] > 0
+        assert primary["max_output_tokens"] > 0
+        assert primary["input_cost_per_token"] > 0
+        assert primary["output_cost_per_token"] > 0
+        assert primary["input_cost_per_audio_token"] > 0
+        assert primary["output_cost_per_audio_token"] > 0
+
+    beijing = primary_map["dashscope/cn-beijing/qwen3.8-omni-flash-realtime"]
+    singapore = primary_map["dashscope/qwen3.8-omni-flash-realtime"]
+    assert beijing["input_cost_per_audio_token"] != singapore["input_cost_per_audio_token"]
 
 
 def test_dashscope_realtime_audio_token_cost_calculation():
@@ -419,6 +534,7 @@ def test_dashscope_realtime_audio_token_cost_calculation():
         RealtimeAPITokenUsageProcessor,
         handle_realtime_stream_cost_calculation,
     )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
     from litellm.llms.dashscope.cost_calculator import cost_per_token as dashscope_cost_per_token
 
     test_model = "qwen3.8-omni-flash-realtime-test-controlled"
@@ -431,7 +547,15 @@ def test_dashscope_realtime_audio_token_cost_calculation():
                 "output_cost_per_token": 7e-07,
                 "input_cost_per_audio_token": 9.3e-07,
                 "output_cost_per_audio_token": 1.87e-06,
-            }
+            },
+            f"dashscope/cn-beijing/{test_model}": {
+                "litellm_provider": "dashscope",
+                "mode": "realtime",
+                "input_cost_per_token": 2.12e-07,
+                "output_cost_per_token": 6.36e-07,
+                "input_cost_per_audio_token": 8.48e-07,
+                "output_cost_per_audio_token": 1.696e-06,
+            },
         }
     )
 
@@ -455,23 +579,67 @@ def test_dashscope_realtime_audio_token_cost_calculation():
     combined_usage = RealtimeAPITokenUsageProcessor.collect_and_combine_usage_from_realtime_stream_results(
         [done_event]
     )
-    expected_in = 200 * 2.3e-07 + 800 * 9.3e-07
-    expected_out = 100 * 7e-07 + 200 * 1.87e-06
 
-    prompt_cost, completion_cost = dashscope_cost_per_token(
+    # Singapore / International rates
+    sg_in = 200 * 2.3e-07 + 800 * 9.3e-07
+    sg_out = 100 * 7e-07 + 200 * 1.87e-06
+    sg_api_base = "wss://ws-sg123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime"
+    sg_logging = LiteLLMLogging(
+        model=f"dashscope/{test_model}",
+        messages=[],
+        stream=True,
+        call_type="arealtime",
+        start_time=None,
+        litellm_call_id="call-sg",
+        function_id="fn-sg",
+    )
+    sg_logging.pre_call(input=None, api_key="sk-test", additional_args={"api_base": sg_api_base})
+    sg_prompt, sg_completion = dashscope_cost_per_token(
         model=test_model,
         usage=combined_usage,
+        api_base=sg_api_base,
     )
-    assert prompt_cost == pytest.approx(expected_in)
-    assert completion_cost == pytest.approx(expected_out)
-
-    total_cost = handle_realtime_stream_cost_calculation(
+    assert sg_prompt == pytest.approx(sg_in)
+    assert sg_completion == pytest.approx(sg_out)
+    sg_total = handle_realtime_stream_cost_calculation(
         results=[done_event],
         combined_usage_object=combined_usage,
         custom_llm_provider="dashscope",
-        litellm_model_name=test_model,
+        litellm_model_name=f"dashscope/{test_model}",
+        litellm_logging_obj=sg_logging,
     )
-    assert total_cost == pytest.approx(expected_in + expected_out)
+    assert sg_total == pytest.approx(sg_in + sg_out)
+
+    # China (Beijing) rates selected automatically from cn-beijing api_base (including provider-prefixed model names)
+    bj_in = 200 * 2.12e-07 + 800 * 8.48e-07
+    bj_out = 100 * 6.36e-07 + 200 * 1.696e-06
+    bj_api_base = "wss://ws-bj123.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
+    bj_logging = LiteLLMLogging(
+        model=f"dashscope/{test_model}",
+        messages=[],
+        stream=True,
+        call_type="arealtime",
+        start_time=None,
+        litellm_call_id="call-bj",
+        function_id="fn-bj",
+    )
+    bj_logging.pre_call(input=None, api_key="sk-test", additional_args={"api_base": bj_api_base})
+    bj_prompt, bj_completion = dashscope_cost_per_token(
+        model=f"dashscope/{test_model}",
+        usage=combined_usage,
+        api_base=bj_api_base,
+    )
+    assert bj_prompt == pytest.approx(bj_in)
+    assert bj_completion == pytest.approx(bj_out)
+    bj_total = handle_realtime_stream_cost_calculation(
+        results=[done_event],
+        combined_usage_object=combined_usage,
+        custom_llm_provider="dashscope",
+        litellm_model_name=f"dashscope/{test_model}",
+        litellm_logging_obj=bj_logging,
+    )
+    assert bj_total == pytest.approx(bj_in + bj_out)
+    assert bj_total < sg_total
 
 
 @pytest.mark.asyncio
@@ -878,3 +1046,79 @@ def test_conversation_item_create_error_evicts_failed_entry():
     assert patched_resp["response"]["output_audio_format"] == "pcm"
     created_resp = normalizer.normalize({"type": "response.created", "response": {"id": "resp_gated_1"}})
     assert created_resp["response"]["metadata"] == {"trace": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_transcription_guardrail_session_created_emits_valid_json_session_update():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+
+    client_ws = MagicMock()
+    client_ws.scope = {"headers": []}
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.send = AsyncMock()
+
+    normalizer = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
+    streaming = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        MagicMock(),
+        model="qwen3.8-omni-flash-realtime",
+        backend_uses_beta_protocol=True,
+        event_normalizer=normalizer,
+    )
+    streaming._has_audio_transcription_guardrails = MagicMock(return_value=True)
+
+    session_created = {"type": "session.created", "session": {"id": "sess_guard_1", "input_audio_format": "pcm"}}
+    handled = await streaming._handle_raw_backend_message(session_created, json.dumps(session_created))
+    assert handled is True
+
+    sent_payloads = [json.loads(call.args[0]) for call in backend_ws.send.call_args_list if call.args]
+    gate_updates = [evt for evt in sent_payloads if evt.get("type") == "session.update"]
+    assert len(gate_updates) == 1
+    assert gate_updates[0]["session"]["turn_detection"]["create_response"] is False
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_response_create_does_not_leak_metadata_to_next_response():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi import WebSocketDisconnect
+
+    from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+
+    req_a = json.dumps({"type": "response.create", "event_id": "evt_a", "response": {"metadata": {"turn": "A"}}})
+    req_b = json.dumps({"type": "response.create", "event_id": "evt_b", "response": {"metadata": {"turn": "B"}}})
+
+    client_ws = MagicMock()
+    client_ws.scope = {"headers": []}
+    client_ws.receive_text = AsyncMock(side_effect=[req_a, req_b, WebSocketDisconnect()])
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.send = AsyncMock()
+
+    normalizer = DashScopeRealtimeNormalizer(model="qwen3.8-omni-flash-realtime")
+    streaming = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        MagicMock(),
+        model="qwen3.8-omni-flash-realtime",
+        backend_uses_beta_protocol=True,
+        event_normalizer=normalizer,
+    )
+    streaming._refuses_turn_over_token_limit = AsyncMock(side_effect=[True, False])
+
+    await streaming.client_ack_messages()
+
+    sent_creates = [
+        json.loads(call.args[0])
+        for call in backend_ws.send.call_args_list
+        if call.args and json.loads(call.args[0]).get("type") == "response.create"
+    ]
+    assert len(sent_creates) == 1
+    assert sent_creates[0]["event_id"] == "evt_b"
+
+    created = normalizer.normalize({"type": "response.created", "response": {"id": "resp_b"}})
+    assert created["response"]["metadata"] == {"turn": "B"}

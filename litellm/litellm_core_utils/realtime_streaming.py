@@ -2526,7 +2526,7 @@ class RealTimeStreaming:
     async def client_ack_messages(self) -> ClientLoopExit:
         import websockets
 
-        client_event: Mapping[str, object]
+        client_event: Mapping[str, object] | None
         try:
             while True:
                 message = await self._receive_client_message_before_setup_deadline()
@@ -2537,6 +2537,7 @@ class RealTimeStreaming:
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
+                client_event = None
                 try:
                     client_event = _decode_json_object(message)
                     msg_type = client_event.get("type")
@@ -2660,20 +2661,18 @@ class RealTimeStreaming:
                     if msg_type == "session.update" and self._event_normalizer:
                         session = as_str_mapping(client_event.get("session"))
                         if isinstance(session, dict):
+                            try:
+                                patched_session = self._event_normalizer.patch_outgoing_session(session)
+                            except ValueError as e:
+                                await self.websocket.send_text(
+                                    realtime_error_event(str(e), error_type="invalid_request_error")
+                                )
+                                continue
                             client_event = {
                                 **client_event,
-                                "session": self._event_normalizer.patch_outgoing_session(session),
+                                "session": patched_session,
                             }
                             message = json.dumps(client_event)
-                    elif self._event_normalizer is not None:
-                        patch_event_fn = getattr(self._event_normalizer, "patch_outgoing_event", None)
-                        if callable(patch_event_fn):
-                            patched_event = patch_event_fn(client_event)
-                            if patched_event is None:
-                                continue
-                            if patched_event is not client_event:
-                                client_event = patched_event
-                                message = json.dumps(client_event)
 
                 except (json.JSONDecodeError, AttributeError):
                     pass
@@ -2687,6 +2686,22 @@ class RealTimeStreaming:
 
                 if starts_response and await self._refuses_turn_over_token_limit():
                     continue
+
+                if msg_type != "session.update" and self._event_normalizer is not None and isinstance(client_event, dict):
+                    patch_event_fn = getattr(self._event_normalizer, "patch_outgoing_event", None)
+                    if callable(patch_event_fn):
+                        try:
+                            patched_event = patch_event_fn(client_event)
+                        except ValueError as e:
+                            await self.websocket.send_text(
+                                realtime_error_event(str(e), error_type="invalid_request_error")
+                            )
+                            continue
+                        if patched_event is None:
+                            continue
+                        if patched_event is not client_event:
+                            client_event = patched_event
+                            message = json.dumps(client_event)
 
                 ## LOGGING
                 # Log after any in-place modifications (GA remap, guardrail
