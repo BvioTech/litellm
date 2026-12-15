@@ -6,11 +6,11 @@
 
 原厂 Jev 可以使用 `typesafe/jev-latest` 并配置 `TYPESAFE_API_KEY`。`/v1/systemone` 接受 `state` 和 `questions`，`/v1/decisions` 接受新版 `input` 格式。原有 OpenRouter 客户端可以继续在 `/v1/decisions`、`/decisions` 或 `/alpha/decisions` 提交带 `state` 的请求，模型需映射到配置过的 OpenRouter 部署。
 
-国内分支使用 `litellm/deploy/docker/Dockerfile`。推送代码后如需发布独立镜像，可在此分支手动运行 Docker Build and Publish，标签为 `litellm-bvio-cn` 和 `sha-<提交 SHA>`。ECR 的 OIDC 信任策略需允许国内分支。旧分支的自动构建继续使用 `litellm-bvio` 标签。
+每次推送到 `litellm-Bvio-CN`（包括合并 PR）都会触发 [Docker Build and Publish](.github/workflows/docker-publish.yml)。工作流使用 `litellm/deploy/docker/Dockerfile` 构建镜像并推送到 ECR，标签为 `litellm-bvio-cn` 和 `sha-<完整提交 SHA>`。ECR 发布角色的 OIDC 信任策略需允许国内分支。`litellm-Bvio` 分支继续使用 `litellm-bvio` 标签。
 
 ### 国内版上线前验证
 
-在 [Docker Build and Publish](.github/workflows/docker-publish.yml) 选择 `litellm-Bvio-CN`，勾选 `verify_only`。这个模式在 runner 上导出 amd64 镜像，核对提交 SHA，断网启动路由并读取测试部署。它只需要仓库读取权限，会跳过 AWS 登录、镜像推送和飞书通知。取消勾选将执行原有发布流程。
+手动验证要求仓库默认分支也包含支持 `workflow_dispatch` 的同名工作流。入口可用时，在 Docker Build and Publish 选择 `litellm-Bvio-CN`，勾选 `verify_only`。这个模式在 runner 上导出 amd64 镜像，核对提交 SHA，断网启动路由并读取测试部署。它只需要仓库读取权限，会跳过 AWS 登录、镜像推送和飞书通知。取消勾选将执行原有发布流程。
 
 旧版部署清单在 `/app` 下执行 `docker/prod_entrypoint.sh --config /app/config.yaml`。镜像将这个路径链接到新版 `/app/docker-entrypoint.sh`。验证作业会按旧命令以非 root 用户启动代理，检查 `/health/liveness`、`/health/readiness` 和 `/v1/models`。在所有环境都切换到新入口前保留该链接。
 

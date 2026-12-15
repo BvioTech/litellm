@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - litellm-Bvio
+      - litellm-Bvio-CN
   workflow_dispatch:
     inputs:
       verify_only:
@@ -92,7 +93,7 @@ jobs:
           PY
 
   build:
-    if: ${{ !inputs.verify_only && (github.ref == 'refs/heads/litellm-Bvio' || (github.ref == 'refs/heads/litellm-Bvio-CN' && github.event_name == 'workflow_dispatch')) }}
+    if: ${{ !inputs.verify_only && (github.ref == 'refs/heads/litellm-Bvio' || github.ref == 'refs/heads/litellm-Bvio-CN') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
