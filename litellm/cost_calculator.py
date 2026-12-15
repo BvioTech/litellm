@@ -913,7 +913,12 @@ def cost_per_token(
             cost_per_token as dashscope_cost_per_token,
         )
 
-        return dashscope_cost_per_token(model=model, usage=usage_block, custom_llm_provider=custom_llm_provider)
+        return dashscope_cost_per_token(
+            model=model,
+            usage=usage_block,
+            custom_llm_provider=custom_llm_provider,
+            api_base=api_base,
+        )
     elif custom_llm_provider == "azure_ai":
         from litellm.llms.azure_ai.cost_calculator import cost_per_token as azure_ai_cost_per_token
 
@@ -4362,13 +4367,39 @@ def live_delegated_model_costs(
     )
 
 
+def _realtime_logging_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:
+    if litellm_logging_obj is None:
+        return None
+    call_details: Final = getattr(litellm_logging_obj, "model_call_details", None)
+    if isinstance(call_details, Mapping):
+        details_base: Final = call_details.get("api_base")
+        if isinstance(details_base, str) and details_base.strip():
+            return details_base
+    litellm_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
+    if isinstance(litellm_params, Mapping):
+        params_base: Final = litellm_params.get("api_base")
+        if isinstance(params_base, str) and params_base.strip():
+            return params_base
+    return None
+
+
 def _candidate_realtime_token_costs(
     model_name: str,
     combined_usage_object: Usage,
     custom_llm_provider: str,
     data_residency: str | None,
+    api_base: str | None = None,
 ) -> tuple[float, float] | None:
     try:
+        if custom_llm_provider in ("dashscope", "qwencloud", "qwen_ai_platform"):
+            from litellm.llms.dashscope.cost_calculator import cost_per_token as dashscope_cost_per_token
+
+            return dashscope_cost_per_token(
+                model=model_name,
+                usage=combined_usage_object,
+                custom_llm_provider=custom_llm_provider,
+                api_base=api_base,
+            )
         return generic_cost_per_token(
             model=model_name,
             usage=combined_usage_object,
@@ -4401,6 +4432,7 @@ def _first_priced_realtime_token_costs(
     combined_usage_object: Usage,
     custom_llm_provider: str,
     data_residency: str | None,
+    api_base: str | None = None,
 ) -> tuple[float, float]:
     candidate_costs: Final = (
         (model_name, costs)
@@ -4412,6 +4444,7 @@ def _first_priced_realtime_token_costs(
                 combined_usage_object=combined_usage_object,
                 custom_llm_provider=custom_llm_provider,
                 data_residency=data_residency,
+                api_base=api_base,
             )
         )
         is not None
@@ -4436,6 +4469,7 @@ def handle_realtime_stream_cost_calculation(
     custom_pricing_model: str | None = None,
     base_pricing_model: str | None = None,
     deployment_models: Sequence[str | None] = (),
+    api_base: str | None = None,
 ) -> float:
     """
     Handles the cost calculation for realtime stream responses.
@@ -4464,11 +4498,13 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
+    resolved_api_base: Final = api_base or _realtime_logging_api_base(litellm_logging_obj)
     input_cost_per_token, output_cost_per_token = _first_priced_realtime_token_costs(
         potential_model_names=potential_model_names,
         combined_usage_object=combined_usage_object,
         custom_llm_provider=custom_llm_provider,
         data_residency=data_residency,
+        api_base=resolved_api_base,
     )
     transcription_cost: Final = (
         handle_realtime_transcription_cost_calculation(

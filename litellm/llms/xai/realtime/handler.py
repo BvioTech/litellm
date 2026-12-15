@@ -31,7 +31,12 @@ class XAIRealtime(OpenAIRealtime):
         """xAI uses a different API base URL."""
         return XAI_API_BASE
 
-    def _make_event_normalizer(self) -> XAIRealtimeNormalizer:
+    def _make_event_normalizer(
+        self,
+        *,
+        model: str = "",
+        openai_beta_realtime: bool = False,
+    ) -> XAIRealtimeNormalizer:
         """Return a fresh per-session XAI normalizer instance."""
         return XAIRealtimeNormalizer()
 

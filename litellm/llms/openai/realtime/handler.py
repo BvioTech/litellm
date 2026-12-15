@@ -174,13 +174,36 @@ class OpenAIRealtime(OpenAIChatCompletion):
     ) -> str:
         return self._construct_url(api_base, query_params)
 
-    def _make_event_normalizer(self) -> RealtimeEventNormalizer | None:
-        """Return a per-session GA event normalizer, or None for passthrough.
+    def _make_event_normalizer(
+        self,
+        *,
+        model: str = "",
+        openai_beta_realtime: bool = False,
+    ) -> RealtimeEventNormalizer | None:
+        """Return a per-session event normalizer, or None for passthrough.
 
-        Subclasses (e.g. XAIRealtime) override this to supply a provider-specific
-        normalizer instance.
+        Subclasses (e.g. XAIRealtime, DashScopeRealtime) override this to supply
+        a provider-specific normalizer instance.
         """
         return None
+
+    def _backend_uses_beta_protocol(self) -> bool | None:
+        """Override to force whether RealTimeStreaming treats the upstream as beta."""
+        return None
+
+    @staticmethod
+    def _merge_extra_headers(
+        headers: Mapping[str, str],
+        extra_headers: object,
+    ) -> Mapping[str, str]:
+        if not isinstance(extra_headers, Mapping):
+            return headers
+        extra_pairs: Final = tuple(
+            (key, str(value)) for key, value in extra_headers.items() if isinstance(key, str) and value is not None
+        )
+        if not extra_pairs:
+            return headers
+        return dict((*headers.items(), *extra_pairs))
 
     def _make_usage_meter(self) -> RealtimeUsageMeter | None:
         """Return a per-session usage meter, or None when billing needs no metering."""
@@ -228,7 +251,10 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     "If your client expects beta event names, add 'OpenAI-Beta: realtime=v1' "
                     "to the WebSocket headers sent to the LiteLLM proxy."
                 )
-            headers: Final = self._get_additional_headers(api_key, openai_beta_realtime=openai_beta_realtime)
+            headers: Final = self._merge_extra_headers(
+                self._get_additional_headers(api_key, openai_beta_realtime=openai_beta_realtime),
+                kwargs.get("extra_headers"),
+            )
 
             # Log a masked request preview consistent with other endpoints.
             logging_obj.pre_call(
@@ -256,7 +282,11 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     force_transcription_model=(
                         model if (query_params or {}).get("intent") == "transcription" else None
                     ),
-                    event_normalizer=self._make_event_normalizer(),
+                    backend_uses_beta_protocol=self._backend_uses_beta_protocol(),
+                    event_normalizer=self._make_event_normalizer(
+                        model=model,
+                        openai_beta_realtime=openai_beta_realtime,
+                    ),
                     usage_meter=self._make_usage_meter(),
                     translation_session=realtime_mode == "translation",
                     drop_params=drop_params,

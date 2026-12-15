@@ -1659,8 +1659,24 @@ class RealTimeStreaming:
     async def _send_proxy_response_create(self, events: Sequence[str]) -> None:
         if await self._refuses_turn_over_token_limit():
             return
+        patch_fn: Final = (
+            getattr(self._event_normalizer, "patch_outgoing_event", None)
+            if self._event_normalizer is not None
+            else None
+        )
         for event in events:
-            await self._send_to_backend(event)
+            outbound = event
+            if callable(patch_fn):
+                try:
+                    parsed: Final = _decode_json(event)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    patched: Final = patch_fn(parsed)
+                    if patched is None:
+                        continue
+                    outbound = json.dumps(patched)
+            await self._send_to_backend(outbound)
 
     async def _end_session_over_token_limit(self, refusal: TurnRefusal) -> None:
         self._ended_over_token_limit = True
@@ -2510,7 +2526,7 @@ class RealTimeStreaming:
     async def client_ack_messages(self) -> ClientLoopExit:
         import websockets
 
-        client_event: Mapping[str, object]
+        client_event: Mapping[str, object] | None
         try:
             while True:
                 message = await self._receive_client_message_before_setup_deadline()
@@ -2521,6 +2537,7 @@ class RealTimeStreaming:
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
+                client_event = None
                 try:
                     client_event = _decode_json_object(message)
                     msg_type = client_event.get("type")
@@ -2644,9 +2661,16 @@ class RealTimeStreaming:
                     if msg_type == "session.update" and self._event_normalizer:
                         session = as_str_mapping(client_event.get("session"))
                         if isinstance(session, dict):
+                            try:
+                                patched_session = self._event_normalizer.patch_outgoing_session(session)
+                            except ValueError as e:
+                                await self.websocket.send_text(
+                                    realtime_error_event(str(e), error_type="invalid_request_error")
+                                )
+                                continue
                             client_event = {
                                 **client_event,
-                                "session": self._event_normalizer.patch_outgoing_session(session),
+                                "session": patched_session,
                             }
                             message = json.dumps(client_event)
 
@@ -2662,6 +2686,22 @@ class RealTimeStreaming:
 
                 if starts_response and await self._refuses_turn_over_token_limit():
                     continue
+
+                if msg_type != "session.update" and self._event_normalizer is not None and isinstance(client_event, dict):
+                    patch_event_fn = getattr(self._event_normalizer, "patch_outgoing_event", None)
+                    if callable(patch_event_fn):
+                        try:
+                            patched_event = patch_event_fn(client_event)
+                        except ValueError as e:
+                            await self.websocket.send_text(
+                                realtime_error_event(str(e), error_type="invalid_request_error")
+                            )
+                            continue
+                        if patched_event is None:
+                            continue
+                        if patched_event is not client_event:
+                            client_event = patched_event
+                            message = json.dumps(client_event)
 
                 ## LOGGING
                 # Log after any in-place modifications (GA remap, guardrail
