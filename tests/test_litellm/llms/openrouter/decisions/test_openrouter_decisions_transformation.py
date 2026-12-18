@@ -9,7 +9,7 @@ import litellm
 from litellm.cost_calculator import get_response_cost_from_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.llms.openrouter.decisions.transformation import OpenRouterDecisionsConfig
+from litellm.llms.openrouter.decisions.passthrough import OpenRouterDecisionsConfig
 
 
 @pytest.mark.parametrize(

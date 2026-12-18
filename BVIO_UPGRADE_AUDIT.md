@@ -1,4 +1,6 @@
-# LiteLLM Bvio 升级评估
+# LiteLLM Bvio v1.100.0 历史升级评估
+
+当前分支基线、Jev 接入和数据库迁移说明见 [BVIO_BRANCH.md](BVIO_BRANCH.md)
 
 评估日期：2026-09-09；分支交付记录更新：2026-09-10
 

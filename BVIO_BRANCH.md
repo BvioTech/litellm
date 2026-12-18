@@ -2,11 +2,11 @@
 
 ## 当前基线
 
-`litellm-Bvio` 基于官方稳定版 `v1.100.0`（`e4f25265704e2b2c6cf6e81be2e4c5cffff896f4`，2026-09-06 发布）
+`litellm-Bvio` 从 `v1.100.0`（分支提交 `5ca77777`）升级到官方 [v1.104.2](https://docs.litellm.ai/release_notes/v1.104.2/v1-104-2)，对应 [fc3920bf](https://github.com/BerriAI/litellm/commit/fc3920bf403124ad075bc04990f999f7e0612e12)。[上一版升级记录](BVIO_UPGRADE_AUDIT.md) 仅供追溯
 
-本次升级重放原有五个功能提交，补充 API 适配与回归测试，并合入远端截至 `f5e7f4ca4ed4c7537c1971fb9797c48b38d104f0` 的后续构建修复。具体比较与验证记录见 [升级评估](BVIO_UPGRADE_AUDIT.md)
+原厂 TypeSafe Jev、统一 Decisions API、Jev 健康检查请求和 Anthropic 拒答映射直接使用上游实现。Bvio 继续兼容旧版 OpenRouter 请求，以及网关排序、路由、告警和特定供应商的参数要求
 
-镜像构建使用完整 checkout 的仓库根 `Dockerfile`，构建上下文需要包含 UI、Rust 和其他构建目录。保留 v1.100.0 的 glibc 2.44 基础镜像与 Python 3.13；UI 安装不挂载 npm cache，uv 禁止托管 Python 下载并显式使用 `/usr/bin/python3.13`
+镜像构建使用完整 checkout 的仓库根 `Dockerfile`，构建上下文需要包含 UI 和 Rust。UI 安装不挂载 npm cache，uv 禁止托管 Python 下载并显式使用 `/usr/bin/python3.13`
 
 ## 自动构建与镜像发布
 
@@ -27,17 +27,17 @@ IAM role 的信任策略需允许本仓库 `litellm-Bvio` 分支的 GitHub OIDC 
 
 Actions summary 保存固定提交镜像地址和 digest，可据此选择部署版本。手动触发时选择 `litellm-Bvio` 分支；工作流进入仓库默认分支后，GitHub 才会显示 `workflow_dispatch` 入口
 
-## 保留的行为
-
-以下结论以 `v1.100.0` 的实际代码为准
+## Bvio 兼容行为
 
 | 功能 | 本分支处理 |
 | --- | --- |
-| 内容过滤结束原因 | 将 `content_filter` 映射为 Anthropic `refusal`，保留相应类型 |
+| 模型列表 | `/models` 和 `/v1/models` 按 `model_info.sort_order` 升序排列。同组取最小有效数值，缺失或无效的排最后，同值按对外模型 ID 排序 |
+| AtlasCloud Responses | 仅对 `api.atlascloud.ai` 移除输入内容块中的 `prompt_cache_breakpoint`，不改动调用方对象 |
+| OpenRouter Jev | 保留旧请求的 `provider`、`user`、`session_id` 和 `trace`，兼容 `mode: decisions` 和 `/alpha/decisions` |
 | 空回复诊断 | 完成流没有可见文本或工具调用时记录一次 warning，包含模型、结束原因、输出 token 数 |
 | ARN 下的 adaptive thinking | application inference profile 不因无法解析模型能力而被降级为固定 thinking 预算 |
 | 旧 thinking 参数 | 通过 `model_info.base_model` 识别真实模型；需要 adaptive 的模型执行转换，Claude 4.6 保留上游接受的显式 legacy 预算 |
-| 高 effort 与关闭 thinking 的冲突 | 保留既有 Bvio 策略：`xhigh` / `max` 所需的 thinking 缺失或关闭时启用 adaptive；`high` 及以下尊重显式 disabled |
+| 高 effort 与关闭 thinking 的冲突 | `xhigh` / `max` 所需的 thinking 缺失或关闭时启用 adaptive；`high` 及以下尊重显式 disabled |
 | 缺少 thinking 时的 effort | Anthropic Messages 桥仍转发 Bedrock 原生 `output_config.effort` |
 | OpenAI 风格 reasoning_effort | 在 Claude 的真实 base model 上恢复档位，保留 Opus 5 的 `max` 和调用方显式原生字段 |
 | Bedrock 账号访问拒绝 | 识别 Anthropic 账号拒绝错误，把命中的 deployment 标记 `blocked` 并在 proxy DB 持久化，同时通过 `FEISHU_WEBHOOK_URL` 告警 |
@@ -66,25 +66,49 @@ Router 对 Bedrock 的 `BadRequestError` / `PermissionDeniedError` 取上游错�
 
 本地 HTTP 服务回归覆盖 Chat Completions 和 Anthropic Messages 的流式及非流式入口：连续命中后同一请求从第三个候选获得回复；两个 deployment（一禁一健康）能降级；普通 400 不停用也不重试；禁用重试与全部候选被拒绝时正常终止。流式成功响应使用真实 Bedrock EventStream 编码，验证回复文本和 Messages 终止事件仅输出一次。单元测试另外覆盖识别边界（含流式 bytes body、prompt 回显、大小写键）、幂等告警、告警不含凭据以及飞书投递失败不影响请求。未进行真实 AWS 或线上验收
 
-## v1.100.0 适配
+## 数据库兼容性
 
-上游 `_translate_reasoning_effort_to_anthropic` 新增必填 `max_tokens`。本分支传入映射后的 `maxTokens`，使 `max_completion_tokens` 优先级和 legacy thinking 预算上限保持一致
+从 `v1.100.0` 到 `v1.104.2` 新增 28 项迁移。实际待执行项取决于目标数据库的迁移记录。上线前先备份，在生产副本演练升级和回滚
 
-上游的 `reasoning_effort` 映射现在生成 `thinking.display: summarized`。本分支保留此行为，调用方显式指定的原生字段仍优先
-
-Claude 的重新映射只作用于真实 Bedrock base model 解析为 `anthropic.*` 的部署，GPT-OSS 和 Nova 2 保留各自的 reasoning 参数
-
-本分支复用上游 `normalize_bedrock_opus_output_config_effort`。例如 Claude Opus 4.6 的 `xhigh` 按上游规则归一为 `max`；对原生 `output_config` 的归一化在 provider-specific 参数合并后执行，并先复制字典以保护调用方对象
-
-空回复诊断将已排队的 `tool_use` 起始块计为可见输出，因此零参数工具调用也能被正确识别。同步、异步和 thinking 转工具调用均有回归用例
+- [影子评估迁移](litellm-proxy-extras/litellm_proxy_extras/migrations/20260831000000_shadow_eval_typed_targets/migration.sql) 将 `LiteLLM_ShadowEvalJob.api_key_id` 改名为 `target_id`，旧记录的 `target_type` 默认为 `key`。旧版查询依赖原字段。使用此功能时应避免新旧实例混跑，回滚镜像前还需恢复旧版兼容的表结构和数据
+- [JWT 映射迁移](litellm-proxy-extras/litellm_proxy_extras/migrations/20260717000000_cascade_delete_jwt_key_mapping_on_token_delete/migration.sql) 为 token 外键启用级联删除，删除 token 时会一起删除对应映射
+- `LiteLLM_SpendLogs` 新增 `litellm_call_id`。两个索引迁移文件仅执行 `SELECT 1`，需要按实际查询和分区方式核查 `api_key, startTime` 与 `litellm_call_id` 索引是否存在
 
 ## 模型配置
+
+### 原厂 TypeSafe Jev
+
+原厂和 OpenRouter 使用不同的模型别名，避免路由在两个供应商之间混选
+
+```yaml
+model_list:
+  - model_name: jev-native
+    litellm_params:
+      model: typesafe/jev-latest
+      api_key: os.environ/TYPESAFE_API_KEY
+    model_info:
+      mode: evaluation
+```
+
+原厂格式使用 `POST /v1/systemone`。以下请求体可直接发给网关
+
+```json
+{
+  "model": "jev-native",
+  "state": "The checkout page returns a 500 error.",
+  "questions": {
+    "is_bug": {"type": "noul", "instructions": "Does this report describe a bug?"}
+  }
+}
+```
+
+统一格式使用 `POST /v1/decisions` 或 `POST /decisions`，传入 `input` 和问题数组。两个地址收到带 `state` 且不带 `input` 的请求时，会走旧版 OpenRouter 路径。原厂格式请使用 `/v1/systemone`
 
 ### OpenRouter Jev Decisions
 
 Jev 使用 OpenRouter 的 [Decisions API](https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-questions-and-answers-request)，输入 `state` 和 `questions`，返回 `answers`。网关提供 `POST /v1/decisions`、`POST /decisions` 和 `POST /alpha/decisions`，其中 `/alpha/decisions` 兼容 OpenRouter SDK 从 `/v1` 基址推导 Decisions 地址的方式
 
-配置示例：
+以下配置保留旧客户端使用的模型别名
 
 ```yaml
 model_list:
@@ -152,15 +176,6 @@ Anthropic Messages 请求使用 `output_config.effort`；OpenAI Chat Completions
 
 ## 验证与发布边界
 
-已对适配后的源码运行 Bedrock Chat 和 Anthropic Adapters 两个目录的测试：740 passed，0 failed。使用既有 Python 3.13 虚拟环境和固定的本地模型表，未重新构建 Rust 扩展或安装整套新 lockfile 环境
+使用隔离的 Python 3.12 环境、对应版本的官方 Rust 扩展和本地模型价格表验证。回归范围包括 Jev 两种协议、鉴权与选路、模型列表、Bedrock 和 Anthropic 适配器、AtlasCloud Responses、告警及前端添加模型表单。另启动本地 LiteLLM 代理，使用模拟上游核对实际 HTTP 请求路径和模型顺序
 
-```bash
-LITELLM_LOCAL_MODEL_COST_MAP=True python -m pytest \
-  tests/test_litellm/llms/bedrock/chat/ \
-  tests/test_litellm/llms/anthropic/experimental_pass_through/adapters/ \
-  -q --tb=short
-```
-
-发布还需完整镜像构建、数据库迁移演练和真实 Bedrock 请求验收。v1.100.0 更新了 Docker 基础镜像并固定使用 Python 3.13；从原基线比较涉及 12 个数据库迁移文件，实际待执行项以部署数据库的迁移记录为准
-
-本记录覆盖源码兼容验证，线上 `thinking.type.enabled` 报错仍需通过实际镜像版本与请求日志核对
+在临时 PostgreSQL 16 中先执行 161 项旧版 SQL 迁移，写入一条影子评估记录，再执行 28 项新增迁移。原目标 ID 和默认目标类型均符合预期。另用临时库执行了 `prisma migrate deploy`，从 161 项升级到 189 项，重复执行无待迁移项。此演练未覆盖生产数据量、并发写入、真实供应商计费或容器内的启动迁移流程

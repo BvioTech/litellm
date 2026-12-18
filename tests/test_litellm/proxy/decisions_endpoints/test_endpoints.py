@@ -61,7 +61,11 @@ def gateway(monkeypatch, upstream):
                     "api_base": base,
                 },
                 "model_info": {"mode": "decisions"},
-            }
+            },
+            {
+                "model_name": "jev-native",
+                "litellm_params": {"model": "typesafe/jev-latest", "api_key": "native-key", "api_base": base},
+            },
         ],
         num_retries=0,
     )
@@ -131,6 +135,51 @@ async def test_decisions_gateway_forwards_native_protocol(gateway, upstream, pat
     assert httpx.Headers(headers)["authorization"] == "Bearer test-upstream-key"
     assert body == {**request_body(), "model": "~typesafe/jev-latest"}
     assert path in LiteLLMRoutes.openai_routes.value
+
+
+@pytest.mark.parametrize("path", ("/v1/decisions", "/decisions"))
+@pytest.mark.asyncio
+async def test_legacy_and_native_jev_share_the_gateway_without_cross_routing(gateway, upstream, path: str):
+    _, requests, responses = upstream
+    question = {"type": "noul", "instructions": "Is this a defect?"}
+    answer = {"type": "noul", "noul": 0.95}
+    usage = {"input_tokens": 123, "output_tokens": 3}
+    responses.put((200, {"model": "jev-latest", "answers": {"is_bug": answer}, "usage": usage}))
+    responses.put((200, {"model": "jev-latest", "answers": {"defect": answer}, "usage": usage}))
+    responses.put((200, {"answers": {"is_bug": answer}, "usage": usage, "provider": "TypeSafe"}))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_server.app),
+        base_url="http://gateway",
+        headers={"Authorization": "Bearer sk-test-gateway-key"},
+    ) as client:
+        native = await client.post(
+            "/v1/systemone", json={"model": "jev-native", "state": "broken", "questions": {"is_bug": question}}
+        )
+        converted = await client.post(
+            path,
+            json={
+                "model": "jev-native",
+                "input": "broken",
+                "questions": [{"name": "defect", "type": "predicate", "instructions": "Is this a defect?"}],
+            },
+        )
+        legacy = await client.post(path, json=request_body())
+    assert native.status_code == 200, native.text
+    assert native.json()["answers"] == {"is_bug": answer}
+    assert converted.status_code == 200, converted.text
+    assert converted.json()["answers"] == [{"type": "predicate", "name": "defect", "probability": 0.95}]
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["provider"] == "TypeSafe"
+    for name in ("is_bug", "defect"):
+        target, headers, body = requests.get_nowait()
+        assert target == "/api/v1/systemone"
+        assert httpx.Headers(headers)["authorization"] == "Bearer native-key"
+        assert body == {"model": "jev-latest", "state": "broken", "questions": {name: question}}
+    target, headers, body = requests.get_nowait()
+    assert target == "/api/alpha/decisions"
+    assert httpx.Headers(headers)["authorization"] == "Bearer test-upstream-key"
+    assert body == {**request_body(), "model": "~typesafe/jev-latest"}
+    assert requests.empty()
 
 
 @pytest.mark.parametrize("status", (400, 429, 503))
@@ -348,7 +397,7 @@ async def test_decisions_cooldown_does_not_use_environment_credentials(upstream,
         exception_status=429,
         cooldown_time=60,
     )
-    assert router.cooldown_cache.cache.get_cache("deployment:jev-cooling:cooldown") is not None
+    assert router.cooldown_cache.cooldown_store.get_cache("deployment:jev-cooling:cooldown") is not None
     monkeypatch.setenv("OPENROUTER_API_KEY", "ambient-key")
     monkeypatch.setenv("OPENROUTER_API_BASE", base)
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -405,25 +454,30 @@ async def test_decisions_alias_can_equal_endpoint_name(upstream, monkeypatch, ga
 
 
 @pytest.mark.asyncio
-async def test_decisions_health_check_uses_native_questions(upstream):
+@pytest.mark.parametrize("suffix", ("/v1", "/alpha/"))
+async def test_decisions_health_check_uses_native_questions(upstream, suffix: str):
     base, requests, responses = upstream
     responses.put(
         (
             200,
             {
-                "answers": {"healthy": {"type": "noul", "noul": 0.99}},
+                "answers": {"reachable": {"type": "noul", "noul": 0.99}},
                 "usage": {"input_tokens": 30, "output_tokens": 3, "cost": 0.00000126},
             },
         )
     )
     result: Final = await litellm.ahealth_check(
-        model_params={"model": "openrouter/typesafe/jev-1.13", "api_key": "test-key", "api_base": base},
+        model_params={
+            "model": "openrouter/typesafe/jev-1.13",
+            "api_key": "test-key",
+            "api_base": base.removesuffix("/v1") + suffix,
+        },
         mode="decisions",
     )
     assert "error" not in result, result
     path, _, body = requests.get_nowait()
     assert path == "/api/alpha/decisions"
-    assert body["questions"]["healthy"]["type"] == "noul"
+    assert body["questions"]["reachable"]["type"] == "noul"
     assert "messages" not in body
     assert "max_tokens" not in body
 
