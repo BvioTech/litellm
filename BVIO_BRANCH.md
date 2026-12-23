@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-`litellm-Bvio` 从 `v1.100.0`（分支提交 `5ca77777`）升级到官方 [v1.104.2](https://docs.litellm.ai/release_notes/v1.104.2/v1-104-2)，对应 [fc3920bf](https://github.com/BerriAI/litellm/commit/fc3920bf403124ad075bc04990f999f7e0612e12)。[上一版升级记录](BVIO_UPGRADE_AUDIT.md) 仅供追溯
+`litellm-Bvio` 从 `v1.104.2`（分支提交 `f079c6a8`）升级到官方 [v1.104.3](https://docs.litellm.ai/release_notes/v1.104.3/v1-104-3)，对应 [3645fe0a](https://github.com/BerriAI/litellm/commit/3645fe0a1cada9e3b4f0cbd50d5e1d436d5b21cb)。[早期升级记录](BVIO_UPGRADE_AUDIT.md) 仅供追溯
 
 原厂 TypeSafe Jev、统一 Decisions API、Jev 健康检查请求和 Anthropic 拒答映射直接使用上游实现。Bvio 继续兼容旧版 OpenRouter 请求，以及网关排序、路由、告警和特定供应商的参数要求
 
@@ -68,6 +68,8 @@ Router 对 Bedrock 的 `BadRequestError` / `PermissionDeniedError` 取上游错�
 
 ## 数据库兼容性
 
+从 `v1.104.2` 升到 `v1.104.3` 没有新增数据库迁移，Prisma schema 保持不变
+
 从 `v1.100.0` 到 `v1.104.2` 新增 28 项迁移。实际待执行项取决于目标数据库的迁移记录。上线前先备份，在生产副本演练升级和回滚
 
 - [影子评估迁移](litellm-proxy-extras/litellm_proxy_extras/migrations/20260831000000_shadow_eval_typed_targets/migration.sql) 将 `LiteLLM_ShadowEvalJob.api_key_id` 改名为 `target_id`，旧记录的 `target_type` 默认为 `key`。旧版查询依赖原字段。使用此功能时应避免新旧实例混跑，回滚镜像前还需恢复旧版兼容的表结构和数据
@@ -77,6 +79,10 @@ Router 对 Bedrock 的 `BadRequestError` / `PermissionDeniedError` 取上游错�
 ## 模型配置
 
 ### 原厂 TypeSafe Jev
+
+在 Add Model 的 Provider 下拉框选择 `TypeSafe`，填入 `typesafe/jev-latest` 和 TypeSafe API Key。使用默认服务地址时可以留空 API Base。Mode 留空时，Test Connect 会按模型元数据使用 `evaluation`，向 `/v1/systemone` 发送测试请求
+
+调用原厂模型时请省略 `safety_identifier`。从本版开始，向不支持该字段的供应商传入它会返回 400。需要兼容旧客户端时，可以为对应 deployment 设置 `drop_params: true`
 
 原厂和 OpenRouter 使用不同的模型别名，避免路由在两个供应商之间混选
 
