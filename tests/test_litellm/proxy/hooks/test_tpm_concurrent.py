@@ -3710,3 +3710,19 @@ async def test_the_project_itpm_reservation_counts_the_request_off_the_event_loo
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+def test_responses_tpm_counts_inline_images_once_and_preserves_text(rate_limiter):
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+
+    handler, _ = rate_limiter
+    text = {"type": "input_text", "text": "data:image/png;base64," + "abcd" * 100}
+    image = {"type": "input_image", "image_url": "data:image/png;base64," + "abcd" * 10000}
+
+    def estimate(*images):
+        data = {"input": [{"role": "user", "content": [text, *images]}], "max_output_tokens": 1024}
+        return handler._estimate_input_and_output_tokens(data=data, call_type="aresponses")
+
+    baseline, output = estimate()
+    assert baseline >= 100
+    assert estimate(image, image) == (baseline + 2 * DEFAULT_IMAGE_TOKEN_COUNT, output)

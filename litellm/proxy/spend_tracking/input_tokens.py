@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -32,6 +34,39 @@ from litellm.rust_bridge.token_counter import (
 TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
 _INPUT_SIZE_FIELDS: Final = ("messages", "prompt", "input", "query", "documents", "tools", "tool_choice")
+
+
+def _is_inline_image(part: object) -> bool:
+    if not isinstance(part, dict) or part.get("type") != "input_image":
+        return False
+    url: Final = part.get("image_url")
+    return isinstance(url, str) and url[: len("data:image/")].lower() == "data:image/"
+
+
+def _split_responses_item(item: object) -> tuple[object, int]:
+    if not isinstance(item, dict):
+        return item, 0
+    field: Final = "output" if item.get("type") == "function_call_output" else "content"
+    parts: Final = item.get(field)
+    if not isinstance(parts, list):
+        return item, 0
+    kept: Final = tuple(part for part in parts if not _is_inline_image(part))
+    image_count: Final = len(parts) - len(kept)
+    if not image_count:
+        return item, 0
+    cleaned: Final = {**item, field: list(kept)}  # mutable-ok: the estimators need JSON dict and list representations
+    return cleaned, image_count
+
+
+def split_responses_images(value: object) -> tuple[object, int]:
+    """Keep inline images out of text estimates without changing the forwarded request."""
+    if not isinstance(value, list) or not value or isinstance(value[0], (int, list)):
+        return value, 0
+    items: Final = tuple(_split_responses_item(item) for item in value)
+    image_count: Final = sum(count for _, count in items)
+    if not image_count:
+        return value, 0
+    return tuple(item for item, _ in items), image_count * max(0, DEFAULT_IMAGE_TOKEN_COUNT)
 
 
 def _approximate_input_size(request_body: Mapping[str, object]) -> int:
@@ -50,20 +85,29 @@ async def count_input_tokens(
 ) -> Mapping[str, int]:
     """Input-token count per model, sharing one native count across models that
     select the same tokenizer."""
+    items: Final = (
+        request_body.get("input") if "messages" not in request_body and "prompt" not in request_body else None
+    )
+    text, image_tokens = split_responses_images(items)
+    # The native counter would tokenize the original image bytes as JSON.
+    counting_body: Final = (
+        request_body if text is items else {**request_body, "input": text}  # mutable-ok: _count_group takes a dict
+    )
     tokenizers: Final[tuple[tuple[str, RustTokenizer | None], ...]] = tuple(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
     group_counts: Final = [
         await _count_group(
-            request_body=request_body,
-            raw_body=raw_body,
+            request_body=counting_body,
+            raw_body=raw_body if text is items else None,
             tokenizer=tokenizer,
             models=tuple(model for model, selected in tokenizers if selected == tokenizer),
         )
         for tokenizer in groups
     ]
-    counts: Final = MappingProxyType({model: tokens for group in group_counts for model, tokens in group.items()})
+    model_counts: Final = chain.from_iterable(group.items() for group in group_counts)
+    counts: Final = MappingProxyType({model: tokens + image_tokens for model, tokens in model_counts})
     verbose_proxy_logger.debug("input token counts: %s", dict(counts))
     return counts
 
@@ -140,7 +184,8 @@ def count_input_tokens_for_model(request_body: dict, model: str) -> int | None:
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
-            return _count_text_tokens(model=model, text=request_body.get("input"))
+            text, image_tokens = split_responses_images(request_body.get("input"))
+            return _count_text_tokens(model=model, text=text) + image_tokens
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
             document_tokens: Final = _count_text_tokens(
@@ -163,7 +208,7 @@ def _count_text_tokens(model: str, text: object) -> int:
         item = stack.pop()
         if item is None:
             continue
-        if isinstance(item, list):
+        if isinstance(item, (list, tuple)):
             stack.extend(item)
             continue
         if isinstance(item, dict):
