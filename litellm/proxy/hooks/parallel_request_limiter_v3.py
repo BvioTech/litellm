@@ -59,6 +59,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     canonical_provider_batch_id,
 )
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
+from litellm.proxy.spend_tracking.input_tokens import split_responses_images
 from litellm.router_utils.add_retry_fallback_headers import (
     ensure_response_additional_headers,
     response_has_hidden_params,
@@ -1037,7 +1038,10 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
                 estimable_data.get("input"),
             )
         )
-        messages, prompt, input_text = selected_fields
+        messages, prompt, raw_input = selected_fields
+        input_text, image_tokens = (
+            split_responses_images(raw_input) if call_type in RESPONSES_API_CALL_TYPES else (raw_input, 0)
+        )
 
         total_chars: Final = (
             len(get_str_from_messages(messages))
@@ -1049,11 +1053,13 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
             else len(input_text)
             if isinstance(input_text, str)
             else sum(len(str(item)) for item in input_text)
-            if isinstance(input_text, list)
+            if isinstance(input_text, (list, tuple))
             else 0
         )
 
-        estimated_input_tokens: Final = max(1, total_chars // DEFAULT_CHARS_PER_TOKEN) if total_chars > 0 else 0
+        estimated_input_tokens: Final = image_tokens + (
+            max(1, total_chars // DEFAULT_CHARS_PER_TOKEN) if total_chars > 0 else 0
+        )
 
         explicit_max_tokens: Final = self._get_explicit_output_cap(data, call_type)
         is_embedding: Final = self._is_embedding_request(data, call_type)
